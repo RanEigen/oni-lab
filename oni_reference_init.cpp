@@ -1,6 +1,7 @@
 // Replay one recorded AllocateCells batch using the supplied Rust ABI profile.
 #include "allocate_batch.hpp"
 #include "game_frame.hpp"
+#include "frame_probe.hpp"
 #include "simsave.hpp"
 #include <algorithm>
 #include <array>
@@ -40,58 +41,28 @@ oni::capture::Bytes frame_regions(const char* path) {
     return std::move(message.body);
 }
 
-// x86_64 Rust reference profile: GameDataUpdate is packed to 4 bytes.
-using SolidInfo = std::array<std::int32_t, 2>;
-using SolidFetches = std::array<std::vector<SolidInfo>, 2>;
-
-void copy_solid_events(const void* update, std::vector<SolidInfo>& events) {
-    static_assert(sizeof(void*) == 8 && sizeof(SolidInfo) == 8);
-    const auto* header = static_cast<const unsigned char*>(update);
-    std::int32_t count;
-    const void* records;
-    std::memcpy(&count, header + 100, sizeof(count));
-    std::memcpy(&records, header + 104, sizeof(records));
-    if (count < 0 || static_cast<std::size_t>(count) > oni::capture::max_payload / sizeof(SolidInfo))
-        throw std::runtime_error("invalid solid event count");
-    if (count && !records) throw std::runtime_error("missing solid events");
-    events.resize(count);
-    if (count) std::memcpy(events.data(), records, events.size() * sizeof(SolidInfo));
-}
-
-void write_solid_events(const std::filesystem::path& directory, const SolidFetches& fetches) {
-    std::ofstream out;
-    out.exceptions(std::ios::failbit | std::ios::badbit);
-    out.open(directory / "solid-events.json");
-    out << "[";
-    for (std::size_t i = 0; i < fetches.size(); ++i) {
-        out << (i ? ",[" : "[");
-        for (std::size_t j = 0; j < fetches[i].size(); ++j) {
-            const auto [cell, solid] = fetches[i][j];
-            out << (j ? ",{" : "{") << "\"cell_idx\":" << cell << ",\"solid\":" << solid << "}";
-        }
-        out << "]";
-    }
-    out << "]\n";
-    out.close();
-}
-
-// Copy each counter before the next fetch can reuse the same backing object.
-std::array<std::int32_t, 2> probe_frame(HandleMessage handle, oni::capture::Bytes& regions,
-                                       SolidFetches* events) {
+void probe_frame(HandleMessage handle, oni::capture::Bytes& regions,
+                 oni::reference::FrameProbeRecorder& recorder, bool solid) {
+    static_assert(sizeof(void*) == 8);
     constexpr int prepare = 1078620451;
     handle(std::bit_cast<std::int32_t>(new_frame_id), static_cast<int>(regions.size()),
            reinterpret_cast<signed char*>(regions.data()));
-
-    std::array<std::int32_t, 2> counts{};
-    for (std::size_t i = 0; i < counts.size(); ++i) {
-        auto& count = counts[i];
-        auto* update = handle(prepare, 0, nullptr);
+    for (int i = 0; i < 2; ++i) {
+        auto* update = static_cast<const unsigned char*>(handle(prepare, 0, nullptr));
         if (!update) throw std::runtime_error("reference PrepareGameData returned null");
-        std::memcpy(&count, update, sizeof(count));
-        if (count < 0) throw std::runtime_error("negative processed frame count");
-        if (events) copy_solid_events(update, (*events)[i]);
+        std::int32_t processed;
+        std::memcpy(&processed, update, sizeof(processed));
+        if (solid) {
+            // x86_64 Rust profile only: GameDataUpdate is packed to 4 bytes.
+            std::int32_t count;
+            const void* records;
+            std::memcpy(&count, update + 100, sizeof(count));
+            std::memcpy(&records, update + 104, sizeof(records));
+            recorder.record(processed, count, records);
+        } else {
+            recorder.record(processed);
+        }
     }
-    return counts;
 }
 
 int main(int argc, char** argv) try {
@@ -122,8 +93,7 @@ int main(int argc, char** argv) try {
     replay_allocate_batch(input, [&](int id, int stride, int count, signed char* bytes) {
         if (input.peek() != std::char_traits<char>::eof() || input.bad())
             throw std::runtime_error("expected exactly one allocation batch");
-        std::optional<std::array<std::int32_t, 2>> counts;
-        SolidFetches events;
+        FrameProbeRecorder observations(solid);
         SnapshotRecorder recorder(argv[3]);
         {
             initialize(nullptr);
@@ -150,18 +120,10 @@ int main(int argc, char** argv) try {
                 std::array<signed char, 4> payload{};
                 if (!handle_message(start_id, payload.size(), payload.data()))
                     throw std::runtime_error("reference Start returned null");
-                if (probe) counts = probe_frame(handle_message, regions, solid ? &events : nullptr);
+                if (probe) probe_frame(handle_message, regions, observations, solid);
             }
         }
-        if (counts) {
-            std::ofstream report;
-            report.exceptions(std::ios::failbit | std::ios::badbit);
-            report.open(std::filesystem::path(argv[3]) / "frame-probe.json");
-            report << "{\"submitted_frames\":1,\"num_frames_processed\":["
-                   << counts->front() << ',' << counts->back() << "]}\n";
-            report.close();
-        }
-        if (solid) write_solid_events(argv[3], events);
+        if (probe) observations.write(argv[3]);
         recorder.finish();
     });
     return 0;

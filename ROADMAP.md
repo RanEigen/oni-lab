@@ -361,3 +361,19 @@ with Path("session.json").open("x", encoding="utf-8") as stream:
 回放时在已有 --allocation、--probe、--recorded-index、--recorded-probe、--solid-events 参数上追加 `--recorded-session session.json`。运行前检查库与六份实验副本的 SHA-256。首个不符返回 1 并给出 check、expected、actual，不启动驱动。已复制的输入会留在输出目录。参数不全或清单无效返回 2。通过后报告包含 verified_session，仍须检查逐次对照结果。
 
 该检查能发现生成清单后混入的文件，包括只变更空白的 JSON。它无法证明录制时的来源或时序，也不防止同时替换清单和数据。勿从待验证的回放输入重新生成预期清单。
+
+### M2：在取数调用点保存单帧的两批观测
+
+`frame_probe.hpp` 提供与参考回放驱动共用的 C++23 录制器。在一次 NewGameFrame 后，为两次 PrepareGameData 返回值使用同一对象。
+
+```cpp
+oni::reference::FrameProbeRecorder probe(true);
+// 每次返回后立即调用一次，须在后端复用内存前完成
+probe.record(processed1, count1, records1);
+probe.record(processed2, count2, records2);
+probe.write(directory);
+```
+
+每批 records 必须指向 count 对连续的原生 int32 字段（cell_idx、solid），由调用方保证缓冲区可读且足够长。空批可传 0 和 nullptr。只录计数时构造参数用 false，每次仅传 processed。录制器不解析游戏对象，具体构建的布局仍须确认。
+
+写入已创建的本次实验目录，拒绝覆盖同名文件。写入异常可能留下不完整文件，须丢弃本次输出。仅在成功后用 frame-probe.json 和 solid-events.json 生成七项清单。合成测试覆盖源缓冲区复用、空批、缺失和多余取数、非法计数及重复写入。

@@ -10,7 +10,22 @@ import zlib
 from pathlib import Path
 
 from oni_lab import diff_snapshots
-from reference_smoke import compare_probes, compare_solid_events, session_manifest
+from reference_smoke import (compare_probes, compare_solid_events, probe_counts,
+                             session_manifest, solid_batches)
+
+
+class FrameProbeTests(unittest.TestCase):
+    def test_capture_borrowed_events(self):
+        source = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "capture"
+            subprocess.run([os.getenv("CXX", "c++"), "-std=c++23", source / "tests/frame_probe.cpp",
+                            "-o", exe], check=True)
+            subprocess.run([exe, root], check=True)
+            self.assertEqual(probe_counts(root), [0, 1])
+            self.assertEqual(solid_batches(root),
+                             [[{"cell_idx": 7, "solid": 0}, {"cell_idx": 7, "solid": 1}], []])
 
 
 @unittest.skipUnless(os.getenv("ONI_SAVE"), "requires built oni-save")
