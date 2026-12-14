@@ -3,12 +3,22 @@
 
   inputs.nixpkgs.url = "flake:nixpkgs";
 
-  outputs = { nixpkgs, ... }:
+  outputs = { self, nixpkgs, ... }:
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
     in
     {
+      packages.${system}.worker = pkgs.writeShellApplication {
+        name = "oni-worker";
+        runtimeInputs = with pkgs; [ python3 gh mono binutils stdenv.cc rustc codex ];
+        text = ''
+          export ONI_REVISION=${self.rev or "unversioned"}
+          exec python3 -I ${self.outPath}/automation/worker.py "$@"
+        '';
+      };
+      nixosModules.oni-lab = import ./automation/module.nix { inherit self; };
+
       packages.${system}.default = pkgs.codex;
 
       checks.${system}.rust-cell-replay = pkgs.runCommand "rust-cell-replay" {
@@ -20,7 +30,7 @@
       '';
 
       devShells.${system}.default = pkgs.mkShell {
-        packages = with pkgs; [ codex cmake python3 mono binutils rustc ];
+        packages = with pkgs; [ codex gh cmake python3 mono binutils rustc ];
         buildInputs = [ pkgs.zlib ];
       };
     };

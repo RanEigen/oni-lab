@@ -1,0 +1,13 @@
+[Unit]
+Description=ONI local experiment queue
+
+[Service]
+Type=oneshot
+Environment=ONI_ADVISE=1
+EnvironmentFile=-%h/.config/oni-lab/env
+ExecStart=%h/.local/state/oni-lab/worker/bin/oni-worker
+TimeoutStartSec=30min
+MemoryMax=8G
+CPUQuota=400%
+UMask=0077
+NoNewPrivileges=true

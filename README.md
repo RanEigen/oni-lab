@@ -52,3 +52,7 @@ env ONI_SAVE="$PWD/oni-save" python3 -m unittest -v
 以第二份数值减第一份得到 delta，再按 |delta| 筛选，min 和 max 两端均包含。默认排除零差值，min 默认 0，max 默认无限，limit 默认 20。--include-equal 将相等项也纳入区间。--limit 只限制行数，0 表示只返回统计。扫描包含边界的整个网格，明细用带边界坐标，按行输出。matched 为命中区间的数量，above_max 为超过上限的有限数值对数量，max_abs_all_finite 为筛选前所有有限数值对的最大绝对差。非有限数值对单列 nonfinite_pairs，不进入这三项。bit_changed 单独计入位型不同的值，包括正负零。查询成功返回 0，即使命中或超标；精确回归检查继续使用 diff。
 
 v15 标准布局支持 temperature、mass、radiation、disease_count、wall_mass、wall_temperature。v14 的 build 587362、外层 7.33、总长 29+28WH 支持前三个物质字段；其余区段不作推断。温差用 K，质量差用 kg。查询只检查网格尺寸、布局、原点和版本等条件，使用者应选取同一场景同一进度的存档。
+
+## 自动实验
+
+[NixOS 安装与私有队列](automation/README.md) · [当前进度](STATUS.md) · [交接](HANDOFF.md)

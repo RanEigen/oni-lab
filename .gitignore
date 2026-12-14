@@ -6,3 +6,13 @@ oni-trace
 *.trace
 *.dll
 .envrc.local
+/local/
+/preflight.json
+*.simsave
+*.so
+*.so.*
+*.sqlite*
+/recordings/
+/artifacts/
+/result
+/.direnv/
