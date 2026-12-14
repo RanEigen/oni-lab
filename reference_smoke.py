@@ -55,8 +55,30 @@ def compare_solid_events(first, repeat):
     return dict(status="equal", events_per_fetch=[len(batch) for batch in expected])
 
 
+SESSION_FIELDS = ("library_sha256", "batch_sha256", "initial_sha256", "frame_sha256",
+                  "recorded_snapshot_sha256", "counts_sha256", "events_sha256")
+
+
+def session_manifest(library, batch, initial, frame, snapshot, counts, events):
+    """Call at capture completion, before moving any files off the recorder."""
+    files = (library, batch, initial, frame, snapshot, counts, events)
+    hashes = {key: digest(Path(path)) for key, path in zip(SESSION_FIELDS, files, strict=True)}
+    return dict(format="oni-room-v1", **hashes)
+
+
+def read_session(path):
+    manifest = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+    keys(manifest, "format " + " ".join(SESSION_FIELDS))
+    require(manifest["format"] == "oni-room-v1", "unsupported recorded session format")
+    for key in SESSION_FIELDS:
+        value = manifest[key]
+        require(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value),
+                f"invalid recorded session fingerprint: {key}")
+    return manifest
+
+
 def run(library, output, driver, save_tool, probe_inputs=None, solid_events=False, allocation=None,
-        recorded_index=None, recorded_probe=None, recorded_library_sha256=None):
+        recorded_index=None, recorded_probe=None, recorded_library_sha256=None, recorded_session=None):
     source = Path(__file__).resolve().parent / "examples/allocate-4x4.onimsg"
     width, height = 4, 4
     case = "allocate-4x4"
@@ -72,6 +94,15 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
                 "bytes": 29 + 36 * padded_width * padded_height}
     require(not solid_events or probe_inputs, "--solid-events requires --probe INITIAL FRAME")
     require(recorded_probe is None or probe_inputs, "--recorded-probe requires --probe INITIAL FRAME")
+    if recorded_session is not None:
+        require(all((allocation, probe_inputs, recorded_index, recorded_probe, solid_events)),
+                "--recorded-session requires --allocation, --probe, --recorded-index, "
+                "--recorded-probe and --solid-events")
+        manifest = read_session(recorded_session)
+        if recorded_library_sha256 is not None:
+            require(recorded_library_sha256.lower() == manifest["library_sha256"],
+                    "conflicting recorded library fingerprints")
+        recorded_library_sha256 = manifest["library_sha256"]
     library = Path(library).resolve(strict=True)
     library_hash = digest(library)
     if recorded_library_sha256 is not None:
@@ -117,6 +148,15 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
         report.update(case=case + "-frame-probe", initial_sha256=digest(initial),
                       frame_sha256=digest(frame), input_source=("caller-supplied allocation, load and frame"
                       if allocation else "caller-supplied load and frame; synthetic allocation"))
+    if recorded_session is not None:
+        # Check the staged bytes the driver and comparisons will actually use.
+        probes = report["recorded_probe_sha256"]
+        actual = dict(report, counts_sha256=probes["frame-probe.json"],
+                      events_sha256=probes["solid-events.json"])
+        for key in SESSION_FIELDS:
+            if actual[key] != manifest[key]:
+                return dict(status="different", check=key, expected=manifest[key], actual=actual[key])
+        report["verified_session"] = manifest
     indexes = []
     for name in ("first", "repeat"):
         directory = output / name
@@ -178,9 +218,12 @@ def main():
                         help="compare the first replay with recorded frame counts and selected events")
     parser.add_argument("--recorded-library-sha256", metavar="HASH",
                         help="require the fingerprint of the simulation library used for recording")
+    parser.add_argument("--recorded-session", type=Path, metavar="MANIFEST",
+                        help="verify all seven recorded session fingerprints before launching the driver")
     args = parser.parse_args()
     report = run(args.library, args.output, args.driver, args.save_tool, args.probe, args.solid_events,
-                 args.allocation, args.recorded_index, args.recorded_probe, args.recorded_library_sha256)
+                 args.allocation, args.recorded_index, args.recorded_probe, args.recorded_library_sha256,
+                 args.recorded_session)
     print(dump(report))
     return int(report["status"] == "different")
 

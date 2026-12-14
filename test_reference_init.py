@@ -10,7 +10,7 @@ import zlib
 from pathlib import Path
 
 from oni_lab import diff_snapshots
-from reference_smoke import compare_probes, compare_solid_events
+from reference_smoke import compare_probes, compare_solid_events, session_manifest
 
 
 @unittest.skipUnless(os.getenv("ONI_SAVE"), "requires built oni-save")
@@ -169,6 +169,31 @@ class ReferenceInitTests(unittest.TestCase):
             self.assertEqual(matched.returncode, 0, matched.stderr)
             self.assertEqual(json.loads(matched.stdout)["recorded_probe_vs_first"]["solid_events"],
                              {"status": "equal", "events_per_fetch": [2, 1]})
+            manifest = oracle / "session.json"
+            allocation = solid_pair / "allocation.onimsg"
+            files = (padded, allocation, root / "border/first/1.simsave", region_file,
+                     left / "1.simsave", counter_file, event_file)
+            expected = session_manifest(*files)
+            manifest.write_text(json.dumps(expected))
+            strict = (*opts, "--allocation", allocation, "4", "4", "--recorded-session", manifest)
+            checked = smoke(padded, root / "session", *strict)
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+            self.assertEqual(json.loads(checked.stdout)["verified_session"], expected)
+            for key, path in zip(("library_sha256", "batch_sha256", "initial_sha256", "frame_sha256",
+                                  "recorded_snapshot_sha256", "counts_sha256", "events_sha256"),
+                                 files, strict=True):
+                original = path.read_bytes()
+                path.write_bytes(original + b" ")
+                destination = root / key
+                rejected = smoke(padded, destination, *strict, "--driver", root / "absent")
+                path.write_bytes(original)
+                self.assertEqual(rejected.returncode, 1, rejected.stderr)
+                self.assertEqual(json.loads(rejected.stdout)["check"], key)
+                self.assertFalse((destination / "first.log").exists())
+            self.assertEqual(smoke(padded, root / "partial", *opts,
+                                   "--recorded-session", manifest).returncode, 2)
+            manifest.write_text(json.dumps(dict(expected, frame_sha256=True)))
+            self.assertEqual(smoke(padded, root / "invalid-session", *strict).returncode, 2)
             event_file.write_text(json.dumps([[b, a], [c]]))
             counter_file.write_text('{"submitted_frames":1,"num_frames_processed":[0,0]}')
             changed = smoke(padded, root / "changed-probe", *opts)

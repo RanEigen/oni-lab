@@ -344,3 +344,20 @@ Linux 下构建 `oni-reference-init`，运行 `oni-reference-init /path/to/refer
 ### M2：回放前核对录制时使用的模拟库
 
 从录制机的 preflight.json 中取出实际加载的 SimDLL 对应的 simulation_libraries 条目的 sha256，传给 reference_smoke.py 的可选参数 `--recorded-library-sha256 HASH`。驱动接收经过哈希检查的绝对路径。指纹不符时输出 expected 和 actual，返回 1，不创建实验目录；格式错误返回 2。匹配时继续逐次回放，在报告中保留双方指纹。合成测试使用两个独立编译的库验证匹配和错配；真实验收仍需在录制机确认库来源，并取得同一会话的输入与观测。
+
+### M2：回放前检查单房间会话的七项指纹
+
+在录制结束、文件停止写入时生成清单，随本次录制单独保存。以下变量依次指向录制时加载的库、分配消息、初态、帧消息、第 0 步索引指向的裸快照、frame-probe.json 和 solid-events.json。
+
+```python
+from pathlib import Path
+from reference_smoke import dump, session_manifest
+
+record = session_manifest(library, batch, initial, frame, snapshot, counts, events)
+with Path("session.json").open("x", encoding="utf-8") as stream:
+    print(dump(record), file=stream)
+```
+
+回放时在已有 --allocation、--probe、--recorded-index、--recorded-probe、--solid-events 参数上追加 `--recorded-session session.json`。运行前检查库与六份实验副本的 SHA-256。首个不符返回 1 并给出 check、expected、actual，不启动驱动。已复制的输入会留在输出目录。参数不全或清单无效返回 2。通过后报告包含 verified_session，仍须检查逐次对照结果。
+
+该检查能发现生成清单后混入的文件，包括只变更空白的 JSON。它无法证明录制时的来源或时序，也不防止同时替换清单和数据。勿从待验证的回放输入重新生成预期清单。
