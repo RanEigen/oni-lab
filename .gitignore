@@ -1,0 +1,8 @@
+__pycache__/
+build/
+oni-save
+oni-trace
+*.sav
+*.trace
+*.dll
+.envrc.local
