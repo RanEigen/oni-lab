@@ -1,0 +1,5 @@
+{"format":"oni-grid-v2","source":"synthetic","build":"oni-trace-v1","case":"scalar-replay","input_sha256":"3d0562e06681517240b791187a558dc5691879f0cd7f2e6e68b0f0fa9190af25","backend":"reference","fields":{"state":"int"},"worlds":{"main":[1,1]},"events":{"marker":{"value":"int"}}}
+{"publication":1,"step":0,"worlds":{"main":{"state":[10]}},"events":[]}
+{"publication":2,"step":2,"worlds":{"main":{"state":[420686]}},"events":[{"type":"marker","payload":{"value":212}},{"type":"marker","payload":{"value":212}},{"type":"marker","payload":{"value":34}}]}
+{"publication":3,"step":2,"worlds":{"main":{"state":[420686]}},"events":[]}
+{"publication":4,"step":3,"worlds":{"main":{"state":[420898]}},"events":[{"type":"marker","payload":{"value":212}}]}

@@ -1,0 +1,5 @@
+{"backend": "event-order", "build": "fixture-v1", "case": "grid-and-events", "events": {"marker": {"cell": "int"}}, "fields": {"element": "int", "temperature": "f32bits"}, "format": "oni-grid-v1", "input_sha256": "9fc086ac1fb5a24610280935099cb4eada8713876ca5343bb11d03ade0948065", "source": "synthetic", "worlds": {"main": [3, 2]}}
+{"events": [], "step": 0, "worlds": {"main": {"element": [1, 1, 1, 1, 1, 1], "temperature": ["43960000", "43960000", "43960000", "43960000", "43960000", "43960000"]}}}
+{"events": [], "step": 1, "worlds": {"main": {"element": [1, 1, 1, 1, 1, 1], "temperature": ["43960000", "43960000", "43960000", "43960000", "43960000", "43960000"]}}}
+{"events": [{"payload": {"cell": 4}, "type": "marker"}, {"payload": {"cell": 1}, "type": "marker"}], "step": 2, "worlds": {"main": {"element": [1, 1, 1, 1, 1, 1], "temperature": ["43960000", "43960000", "43960000", "43960000", "43960000", "43960000"]}}}
+{"events": [], "step": 3, "worlds": {"main": {"element": [1, 1, 1, 1, 1, 1], "temperature": ["43960000", "43960000", "43960000", "43960000", "43960000", "43960000"]}}}

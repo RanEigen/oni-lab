@@ -1,0 +1,193 @@
+"""Compare independent allocation and frame replays under the Rust reference profile."""
+import argparse
+import json
+from itertools import zip_longest
+import re
+import shutil
+from pathlib import Path
+import struct
+import subprocess
+import sys
+
+from oni_lab import diff_snapshots, digest, dump, integer, keys, require, snapshot_index, unique
+
+
+def probe_counts(directory):
+    path = directory / "frame-probe.json"
+    report = json.loads(path.read_text(), object_pairs_hook=unique)
+    keys(report, "submitted_frames num_frames_processed")
+    require(integer(report["submitted_frames"]) and report["submitted_frames"] == 1,
+            f"{path}: expected one submitted frame")
+    counts = report["num_frames_processed"]
+    require(isinstance(counts, list) and len(counts) == 2 and
+            all(integer(n) and 0 <= n <= 0x7fffffff for n in counts),
+            f"{path}: expected two nonnegative i32 counters")
+    return counts
+
+
+def compare_probes(first, repeat):
+    expected, actual = probe_counts(first), probe_counts(repeat)
+    for fetch, (a, b) in enumerate(zip(expected, actual), 1):
+        if a != b:
+            return dict(status="different", fetch=fetch, expected=a, actual=b)
+    return dict(status="equal", num_frames_processed=actual)
+
+
+def solid_batches(directory):
+    path = directory / "solid-events.json"
+    batches = json.loads(path.read_text(), object_pairs_hook=unique)
+    require(isinstance(batches, list) and len(batches) == 2, f"{path}: expected two fetches")
+    for fetch, batch in enumerate(batches, 1):
+        require(isinstance(batch, list), f"{path}: invalid batch at fetch {fetch}")
+        for event in batch:
+            keys(event, "cell_idx solid")
+            require(all(integer(v) and -(2**31) <= v < 2**31 for v in event.values()),
+                    f"{path}: invalid SolidInfo at fetch {fetch}")
+    return batches
+
+
+def compare_solid_events(first, repeat):
+    expected, actual = solid_batches(first), solid_batches(repeat)
+    for fetch, (left, right) in enumerate(zip(expected, actual), 1):
+        for position, (a, b) in enumerate(zip_longest(left, right), 1):
+            if a != b:
+                return dict(status="different", fetch=fetch, position=position, expected=a, actual=b)
+    return dict(status="equal", events_per_fetch=[len(batch) for batch in expected])
+
+
+def run(library, output, driver, save_tool, probe_inputs=None, solid_events=False, allocation=None,
+        recorded_index=None, recorded_probe=None, recorded_library_sha256=None):
+    source = Path(__file__).resolve().parent / "examples/allocate-4x4.onimsg"
+    width, height = 4, 4
+    case = "allocate-4x4"
+    provenance = "synthetic"
+    if allocation:
+        source, width_arg, height_arg = allocation
+        width, height = int(width_arg), int(height_arg)
+        require(width > 0 and height > 0, "expected positive room dimensions")
+        case = "caller-allocation"
+        provenance = "caller-supplied allocation"
+    padded_width, padded_height = width + 2, height + 2
+    expected = {"width": padded_width, "height": padded_height,
+                "bytes": 29 + 36 * padded_width * padded_height}
+    require(not solid_events or probe_inputs, "--solid-events requires --probe INITIAL FRAME")
+    require(recorded_probe is None or probe_inputs, "--recorded-probe requires --probe INITIAL FRAME")
+    library = Path(library).resolve(strict=True)
+    library_hash = digest(library)
+    if recorded_library_sha256 is not None:
+        require(re.fullmatch(r"[0-9a-fA-F]{64}", recorded_library_sha256),
+                "expected a 64-digit hexadecimal recorded library SHA-256")
+        recorded_library_sha256 = recorded_library_sha256.lower()
+        if library_hash != recorded_library_sha256:
+            return dict(status="different", check="library_sha256",
+                        expected=recorded_library_sha256, actual=library_hash)
+    output.mkdir()
+    batch = output / "allocation.onimsg"
+    shutil.copyfile(source, batch)
+    report = {"case": case, "input_source": provenance,
+              "library_sha256": library_hash, "batch_sha256": digest(batch)}
+    if recorded_library_sha256 is not None:
+        report["recorded_library_sha256"] = recorded_library_sha256
+    baseline = output / "recorded"
+    if recorded_index is not None or recorded_probe is not None:
+        baseline.mkdir()
+    if recorded_probe is not None:
+        names = ["frame-probe.json"]
+        if solid_events:
+            names.append("solid-events.json")
+        for name in names:
+            shutil.copyfile(recorded_probe / name, baseline / name)
+        report["recorded_probe_sha256"] = {name: digest(baseline / name) for name in names}
+    if recorded_index is not None:
+        entries = snapshot_index(recorded_index)
+        require(len(entries) == 1 and entries[0]["step"] == 0,
+                "expected one recorded step-zero publication")
+        snapshot = baseline / "1.simsave"
+        shutil.copyfile(recorded_index.parent / entries[0]["snapshot"], snapshot)
+        baseline_index = baseline / "index.json"
+        baseline_index.write_text(dump([dict(entries[0], snapshot=snapshot.name)]) + "\n")
+        report["recorded_snapshot_sha256"] = digest(snapshot)
+    extra = []
+    if probe_inputs:
+        initial, frame = output / "initial.simsave", output / "frame.onimsg"
+        for source, destination in zip(probe_inputs, (initial, frame)):
+            shutil.copyfile(source, destination)
+        mode = "--probe-solid-events" if solid_events else "--probe-frame"
+        extra = ["--load", initial, "--start", mode, frame]
+        report.update(case=case + "-frame-probe", initial_sha256=digest(initial),
+                      frame_sha256=digest(frame), input_source=("caller-supplied allocation, load and frame"
+                      if allocation else "caller-supplied load and frame; synthetic allocation"))
+    indexes = []
+    for name in ("first", "repeat"):
+        directory = output / name
+        with (output / f"{name}.log").open("w") as log:
+            subprocess.run([driver, library, batch, directory, *extra], stdout=log, check=True)
+        index = directory / "index.json"
+        entries = snapshot_index(index)
+        require(len(entries) == 1 and entries[0]["step"] == 0, "expected one step-zero publication")
+        path = directory / entries[0]["snapshot"]
+        with path.open("rb") as stream:
+            header = stream.read(20)
+        require(len(header) == 20, f"{name}: truncated snapshot")
+        magic, version, width, height = struct.unpack("<8sIII", header)
+        require(magic == b"SIMSAVE\0" and version == 15, f"{name}: expected SIMSAVE v15")
+        layout = {"width": width, "height": height, "bytes": path.stat().st_size}
+        if layout != expected:
+            return dict(report, status="different", run=name, expected=expected, actual=layout)
+        indexes.append(index)
+    comparison = diff_snapshots(*indexes, save_tool)
+    report.update(status=comparison["status"], layout=layout, comparison=comparison)
+    if probe_inputs and comparison["status"] == "equal":
+        report["frame_probe"] = compare_probes(output / "first", output / "repeat")
+        report["status"] = report["frame_probe"]["status"]
+        if solid_events:
+            report["solid_events"] = compare_solid_events(output / "first", output / "repeat")
+            if report["solid_events"]["status"] == "different":
+                report["status"] = "different"
+    if recorded_index is not None:
+        recorded = diff_snapshots(baseline_index, indexes[0], save_tool)
+        report["recorded_vs_first"] = recorded
+        if recorded["status"] == "different":
+            report["status"] = "different"
+    if recorded_probe is not None:
+        first = output / "first"
+        checks = {"frame_probe": compare_probes(baseline, first)}
+        if solid_events:
+            checks["solid_events"] = compare_solid_events(baseline, first)
+        report["recorded_probe_vs_first"] = checks
+        if any(check["status"] == "different" for check in checks.values()):
+            report["status"] = "different"
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("library", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--driver", default="oni-reference-init")
+    parser.add_argument("--save-tool", default="oni-save")
+    parser.add_argument("--allocation", nargs=3, metavar=("BATCH.onimsg", "WIDTH", "HEIGHT"),
+                        help="replay this batch and check the expected unpadded room dimensions")
+    parser.add_argument("--probe", nargs=2, type=Path, metavar=("INITIAL.simsave", "FRAME.onimsg"),
+                        help="also replay Start and compare both PrepareGameData fetches")
+    parser.add_argument("--solid-events", action="store_true",
+                        help="compare ordered SolidInfo events for both probe fetches")
+    parser.add_argument("--recorded-index", type=Path,
+                        help="also compare the first replay with a recorded step-zero snapshot index")
+    parser.add_argument("--recorded-probe", type=Path, metavar="DIRECTORY",
+                        help="compare the first replay with recorded frame counts and selected events")
+    parser.add_argument("--recorded-library-sha256", metavar="HASH",
+                        help="require the fingerprint of the simulation library used for recording")
+    args = parser.parse_args()
+    report = run(args.library, args.output, args.driver, args.save_tool, args.probe, args.solid_events,
+                 args.allocation, args.recorded_index, args.recorded_probe, args.recorded_library_sha256)
+    print(dump(report))
+    return int(report["status"] == "different")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        print(dump({"status": "error", "detail": str(error)}), file=sys.stderr)
+        sys.exit(2)

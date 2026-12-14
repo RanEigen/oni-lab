@@ -1,0 +1,240 @@
+import hashlib
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+import zlib
+from pathlib import Path
+
+from oni_lab import diff_snapshots
+from reference_smoke import compare_probes, compare_solid_events
+
+
+@unittest.skipUnless(os.getenv("ONI_SAVE"), "requires built oni-save")
+class ReferenceInitTests(unittest.TestCase):
+    def test_first_publication(self):
+        source = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe, lib, batch = (root / name for name in ("driver", "fixture.so", "batch"))
+            cxx = os.getenv("CXX", "c++")
+            subprocess.run([cxx, "-std=c++23", source / "oni_reference_init.cpp", "-lz", "-ldl",
+                            "-o", exe], check=True)
+            subprocess.run([cxx, "-std=c++23", "-shared", "-fPIC", "-pthread",
+                            source / "tests/reference_init_backend.cpp", "-o", lib], check=True)
+
+            padded = root / "padded.so"
+            subprocess.run([cxx, "-std=c++23", "-shared", "-fPIC", "-pthread", "-DTEST_REFERENCE_BORDER",
+                            source / "tests/reference_init_backend.cpp", "-o", padded], check=True)
+            def smoke(backend, output, *extra):
+                return subprocess.run([sys.executable, source / "reference_smoke.py", backend, output,
+                                       "--driver", exe, "--save-tool", os.environ["ONI_SAVE"], *extra],
+                                      capture_output=True)
+            wrong = smoke(lib, root / "no-border")
+            self.assertEqual(wrong.returncode, 1, wrong.stderr)
+            self.assertEqual(json.loads(wrong.stdout)["actual"], {"width": 4, "height": 4, "bytes": 605})
+            expected_hash = hashlib.sha256(padded.read_bytes()).hexdigest()
+            rejected_dir = root / "wrong-library"
+            mismatch = smoke(lib, rejected_dir, "--recorded-library-sha256", expected_hash)
+            self.assertEqual(mismatch.returncode, 1, mismatch.stderr)
+            self.assertEqual(json.loads(mismatch.stdout), dict(status="different", check="library_sha256",
+                             expected=expected_hash, actual=hashlib.sha256(lib.read_bytes()).hexdigest()))
+            self.assertFalse(rejected_dir.exists())
+            invalid = smoke(lib, rejected_dir, "--recorded-library-sha256", "x" * 64)
+            self.assertEqual(invalid.returncode, 2, invalid.stderr)
+            self.assertFalse(rejected_dir.exists())
+            accepted = smoke(padded, root / "border", "--recorded-library-sha256", expected_hash.upper())
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            report = json.loads(accepted.stdout)
+            self.assertEqual(report["recorded_library_sha256"], expected_hash)
+            self.assertEqual(report["layout"], {"width": 6, "height": 6, "bytes": 1325})
+            self.assertEqual(report["comparison"], {"status": "equal", "publications": 1})
+            self.assertEqual(smoke(lib, root / "border").returncode, 2)
+
+            def frame(first_width):
+                data = b"".join(struct.pack("<iiBB", w, h, 0, 0) for w, h in [(first_width, 2), (3, 2)])
+                body = struct.pack("<III", 1092408308, 0, len(data)) + data
+                return b"ONIMSG01" + body + struct.pack("<I", zlib.crc32(body))
+
+            batch.write_bytes(frame(2))
+            custom_dir = root / "custom"
+            custom = smoke(padded, custom_dir, "--allocation", batch, "3", "2")
+            self.assertEqual(custom.returncode, 0, custom.stderr)
+            report = json.loads(custom.stdout)
+            self.assertEqual(report["layout"], {"width": 5, "height": 4, "bytes": 749})
+            self.assertEqual(report["input_source"], "caller-supplied allocation")
+            self.assertEqual((custom_dir / "allocation.onimsg").read_bytes(), frame(2))
+            self.assertEqual(report["comparison"], {"status": "equal", "publications": 1})
+            # Independent oracle: the padded fixture updates the marker for 4x4 then 5x4.
+            baseline = root / "observed"
+            baseline.mkdir()
+            recorded = baseline / "room.simsave"
+            observed = (b"SIMSAVE\0" + struct.pack("<5IB", 15, 5, 4, 0, 0, 0)
+                        + struct.pack("<I", (16 * 31 + 20) & 127) + bytes(36 * 20 - 4))
+            recorded.write_bytes(observed)
+            index = baseline / "index.json"
+            index.write_text(json.dumps([{"publication": 1, "step": 0, "snapshot": recorded.name}]))
+            opts = ("--allocation", batch, "3", "2", "--recorded-index", index)
+            match = smoke(padded, root / "matched", *opts)
+            self.assertEqual(match.returncode, 0, match.stderr)
+            self.assertEqual(json.loads(match.stdout)["recorded_vs_first"]["status"], "equal")
+            different = bytearray(observed)
+            different[33] ^= 1
+            recorded.write_bytes(different)
+            mismatch = smoke(padded, root / "mismatched", *opts)
+            self.assertEqual(mismatch.returncode, 1, mismatch.stderr)
+            result = json.loads(mismatch.stdout)
+            self.assertEqual(result["comparison"]["status"], "equal")
+            delta = result["recorded_vs_first"]
+            self.assertEqual((delta["publication"], delta["step"], delta["snapshot"]["field"],
+                              delta["snapshot"]["expected_byte"], delta["snapshot"]["actual_byte"]),
+                             (1, 0, "temperature", 1, 0))
+            self.assertEqual((root / "matched/recorded/1.simsave").read_bytes(), observed)
+            recorded.write_bytes(observed[:-1])
+            self.assertEqual(smoke(padded, root / "invalid-baseline", *opts).returncode, 2)
+            swapped = smoke(padded, root / "swapped", "--allocation", batch, "2", "3")
+            self.assertEqual(swapped.returncode, 1, swapped.stderr)
+            self.assertEqual(json.loads(swapped.stdout)["expected"], {"width": 4, "height": 5, "bytes": 749})
+            self.assertEqual(json.loads(swapped.stdout)["actual"], report["layout"])
+            for name, width in [("ref", 2), ("replay", 2), ("changed", 1)]:
+                batch.write_bytes(frame(width))
+                subprocess.run([exe, lib, batch, root / name], check=True)
+            grid = (root / "ref/1.simsave").read_bytes()
+            expected = b"SIMSAVE\0" + struct.pack("<5IB", 15, 3, 2, 0, 0, 0)
+            self.assertEqual(grid, expected + struct.pack("<I", 2) + bytes(36*6 - 4))
+            def compare(name):
+                return diff_snapshots(root / "ref/index.json", root / name / "index.json",
+                                      os.environ["ONI_SAVE"])
+            self.assertEqual(compare("replay"), {"status": "equal", "publications": 1})
+            result = compare("changed")
+            self.assertEqual((result["step"], result["publication"], result["snapshot"]["field"]),
+                             (0, 1, "element_hash"))
+            initial = root / "initial.simsave"
+            data = (b"SIMSAVE\0" + struct.pack("<IIIiiB", 15, 3, 2, -7, 12, 0x81)
+                    + bytes(range(216)))
+            initial.write_bytes(data)
+            def load(name):
+                return subprocess.run([exe, lib, batch, root / name, "--load", initial],
+                                      capture_output=True)
+            self.assertEqual(load("loaded").returncode, 0)
+            self.assertEqual((root / "loaded/1.simsave").read_bytes(), data)
+            def launch(backend, name, *extra):
+                return subprocess.run([exe, backend, batch, root / name, "--load", initial, "--start", *extra],
+                                      capture_output=True, timeout=10)
+            started = launch(lib, "started")
+            self.assertEqual((started.returncode, started.stdout.splitlines()), (0, [b"started", b"joined"]))
+            self.assertEqual((root / "started/1.simsave").read_bytes(), data)
+            self.assertEqual(json.loads((root / "started/index.json").read_text()),
+                             [{"publication": 1, "step": 0, "snapshot": "1.simsave"}])
+            probe = launch(lib, "probe", "--probe-frame")
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+            self.assertEqual(json.loads((root / "probe/frame-probe.json").read_text()),
+                             {"submitted_frames": 1, "num_frames_processed": [0, 1]})
+            self.assertEqual((root / "probe/index.json").read_bytes(),
+                             (root / "started/index.json").read_bytes())
+            region_file = root / "regions.onimsg"
+            regions = (struct.pack("<7I", 0x3e800000, 0xffffffff, 0, 3, 2, 0x80000000, 0)
+                       + struct.pack("<7I", 0x3f000000, 4, 5, 6, 7, 0x3f800000, 0x7fc00019))
+            def encoded(payload, kind=3519640899):
+                body = struct.pack("<III", kind, 0, len(payload)) + payload
+                return b"ONIMSG01" + body + struct.pack("<I", zlib.crc32(body))
+            region_file.write_bytes(encoded(regions))
+            output = root / "probe-pair"
+            pair = smoke(padded, output, "--probe", root / "border/first/1.simsave", region_file)
+            self.assertEqual(pair.returncode, 0, pair.stderr)
+            self.assertEqual(json.loads(pair.stdout)["frame_probe"],
+                             {"status": "equal", "num_frames_processed": [0, 1]})
+            solid_pair = root / "solid-pair"
+            paired = smoke(padded, solid_pair, "--probe", root / "border/first/1.simsave",
+                           region_file, "--solid-events")
+            self.assertEqual(paired.returncode, 0, paired.stderr)
+            self.assertEqual(json.loads(paired.stdout)["solid_events"],
+                             {"status": "equal", "events_per_fetch": [2, 1]})
+            left, right = solid_pair / "first", solid_pair / "repeat"
+            batches = json.loads((left / "solid-events.json").read_text())
+            a, b = batches[0]
+            c, = batches[1]
+            oracle = root / "captured-probe"
+            oracle.mkdir()
+            counter_file = oracle / "frame-probe.json"
+            counter_file.write_text('{"submitted_frames":1,"num_frames_processed":[0,1]}')
+            event_file = oracle / "solid-events.json"
+            event_file.write_text(json.dumps([[a, b], [c]]))
+            opts = ("--probe", root / "border/first/1.simsave", region_file, "--solid-events",
+                    "--recorded-probe", oracle, "--recorded-index", left / "index.json")
+            matched = smoke(padded, root / "matched-probe", *opts)
+            self.assertEqual(matched.returncode, 0, matched.stderr)
+            self.assertEqual(json.loads(matched.stdout)["recorded_probe_vs_first"]["solid_events"],
+                             {"status": "equal", "events_per_fetch": [2, 1]})
+            event_file.write_text(json.dumps([[b, a], [c]]))
+            counter_file.write_text('{"submitted_frames":1,"num_frames_processed":[0,0]}')
+            changed = smoke(padded, root / "changed-probe", *opts)
+            self.assertEqual(changed.returncode, 1, changed.stderr)
+            report = json.loads(changed.stdout)
+            self.assertEqual(report["solid_events"]["status"], "equal")
+            self.assertEqual(report["frame_probe"]["status"], "equal")
+            self.assertEqual(report["recorded_probe_vs_first"], {
+                "frame_probe": dict(status="different", fetch=2, expected=0, actual=1),
+                "solid_events": dict(status="different", fetch=1, position=1, expected=b, actual=a),
+            })
+            event_file.unlink()
+            self.assertEqual(smoke(padded, root / "missing-events", *opts).returncode, 2)
+            for candidate, fetch, pos, expected, actual in [
+                ([[b, a], [c]], 1, 1, a, b),
+                ([[a, b], []], 2, 1, c, None),
+                ([[a, b, b], [c]], 1, 3, None, b),
+            ]:
+                (right / "solid-events.json").write_text(json.dumps(candidate))
+                self.assertEqual(compare_solid_events(left, right),
+                                 dict(status="different", fetch=fetch, position=pos,
+                                      expected=expected, actual=actual))
+            (right / "solid-events.json").write_text('[[], [{"cell_idx":true,"solid":1}]]')
+            with self.assertRaises(ValueError):
+                compare_solid_events(left, right)
+            probe_path = output / "repeat/frame-probe.json"
+            def replace_counts(counts):
+                probe_path.write_text(json.dumps({"submitted_frames": 1, "num_frames_processed": counts}))
+                return compare_probes(output / "first", output / "repeat")
+            self.assertEqual(replace_counts([0, 0]), {"status": "different", "fetch": 2,
+                                                      "expected": 1, "actual": 0})
+            with self.assertRaises(ValueError):
+                replace_counts([False, 1])
+            replay = launch(lib, "two-regions", "--probe-frame", region_file)
+            self.assertEqual(replay.returncode, 0, replay.stderr)
+            self.assertIn(b"regions=" + regions.hex().encode(), replay.stdout.splitlines())
+            self.assertEqual((root / "two-regions/frame-probe.json").read_bytes(),
+                             (root / "probe/frame-probe.json").read_bytes())
+            for n, bad in enumerate([encoded(b""), encoded(regions[:-1]), encoded(regions, 1),
+                                     encoded(regions) + b"x", encoded(regions)[:-1]]):
+                region_file.write_bytes(bad)
+                name = f"bad-region-{n}"
+                self.assertEqual(launch(lib, name, "--probe-frame", region_file).returncode, 2)
+                self.assertFalse((root / name).exists())
+            # Restore a valid frame after the malformed-input cases above.
+            region_file.write_bytes(encoded(regions))
+            solid = launch(lib, "solid", "--probe-solid-events", region_file)
+            self.assertEqual(solid.returncode, 0, solid.stderr)
+            self.assertEqual(json.loads((root / "solid/solid-events.json").read_text()),
+                             [[{"cell_idx": 7, "solid": 0}, {"cell_idx": 7, "solid": 1}],
+                              [{"cell_idx": 9, "solid": 1}]])
+            self.assertFalse((root / "probe/solid-events.json").exists())
+            reject = root / "reject.so"
+            subprocess.run([cxx, "-std=c++23", "-shared", "-fPIC", "-pthread", "-DTEST_REJECT_START",
+                            source / "tests/reference_init_backend.cpp", "-o", reject], check=True)
+            failed = launch(reject, "refused")
+            self.assertEqual(failed.returncode, 2)
+            self.assertIn(b"Start returned null", failed.stderr)
+            self.assertFalse((root / "refused/index.json").exists())
+            for label, bad in [("truncated", data[:-1]), ("trailing", data + b"x"),
+                               ("backend-reject", data[:12] + struct.pack("<II", 2, 3) + data[20:])]:
+                initial.write_bytes(bad)
+                self.assertEqual(load(label).returncode, 2)
+                self.assertFalse((root / label / "index.json").exists())
+            for invalid in (frame(2) + frame(2), frame(2)[:-1], frame(0)):
+                batch.write_bytes(invalid)
+                out = root / ("invalid-" + str(len(invalid)))
+                self.assertEqual(subprocess.run([exe, lib, batch, out], capture_output=True).returncode, 2)
+                self.assertFalse((out / "index.json").exists())
