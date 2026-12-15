@@ -9,17 +9,18 @@
       pkgs = nixpkgs.legacyPackages.${system};
     in
     {
-      packages.${system}.worker = pkgs.writeShellApplication {
-        name = "oni-worker";
-        runtimeInputs = with pkgs; [ python3 gh mono binutils stdenv.cc rustc codex ];
-        text = ''
-          export ONI_REVISION=${self.rev or "unversioned"}
-          exec python3 -I ${self.outPath}/automation/worker.py "$@"
-        '';
+      packages.${system} = {
+        default = pkgs.codex;
+        worker = pkgs.writeShellApplication {
+          name = "oni-worker";
+          runtimeInputs = with pkgs; [ python3 gh mono binutils stdenv.cc rustc codex ];
+          text = ''
+            export ONI_REVISION=${self.rev or "unversioned"}
+            exec python3 -I ${self.outPath}/automation/worker.py "$@"
+          '';
+        };
       };
       nixosModules.oni-lab = import ./automation/module.nix { inherit self; };
-
-      packages.${system}.default = pkgs.codex;
 
       checks.${system}.rust-cell-replay = pkgs.runCommand "rust-cell-replay" {
         nativeBuildInputs = [ pkgs.rustc pkgs.python3 ];
