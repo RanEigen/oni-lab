@@ -344,3 +344,12 @@ Linux 下构建 `oni-reference-init`，运行 `oni-reference-init /path/to/refer
 ### M2：回放前核对录制时使用的模拟库
 
 从录制机的 preflight.json 中取出实际加载的 SimDLL 对应的 simulation_libraries 条目的 sha256，传给 reference_smoke.py 的可选参数 `--recorded-library-sha256 HASH`。驱动接收经过哈希检查的绝对路径。指纹不符时输出 expected 和 actual，返回 1，不创建实验目录；格式错误返回 2。匹配时继续逐次回放，在报告中保留双方指纹。合成测试使用两个独立编译的库验证匹配和错配；真实验收仍需在录制机确认库来源，并取得同一会话的输入与观测。
+
+### 初始化回调的返回类型预检
+
+在项目开发环境运行 `python3 preflight.py --reference-callback`。本地 JSON 的
+`reference_callback_return` 将当前程序集的初始化回调返回类型与参考驱动的
+`void` 声明比较。结果为 `matches`、`differs` 或 `unknown`。
+该检查仅读取元数据，按完整类型名和方法索引寻找委托的 Invoke。
+返回类型一致时，参数布局、调用约定、回调行为和同步边界仍需分别核对。
+预检退出码沿用输入完整性规则，未提供存档时仍可读取上述结果。
