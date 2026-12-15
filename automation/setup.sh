@@ -9,7 +9,7 @@ test -z "$(git status --porcelain --untracked-files=normal)" || {
 state="$HOME/.local/state/oni-lab"
 units="$HOME/.config/systemd/user"
 mkdir -p "$state" "$units"
-nix build --no-write-lock-file .#worker --out-link "$state/worker"
+ONI_BUILD_REVISION="$(git rev-parse HEAD)" nix build --impure --no-write-lock-file .#worker --out-link "$state/worker"
 export GH_HOST=github.com
 test "$(gh api user --jq .id)" = 153046887 || { echo 'Sign in as RanEigen with gh auth login.'; exit 1; }
 if ! gh api repos/RanEigen/oni-lab-control --silent; then
