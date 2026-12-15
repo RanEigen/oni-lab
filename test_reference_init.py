@@ -30,6 +30,49 @@ class FrameProbeTests(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv("ONI_SAVE"), "requires built oni-save")
 class ReferenceInitTests(unittest.TestCase):
+    def test_room_capture_and_replay(self):
+        source = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            driver, lib, caller = (root / name for name in ("driver", "room.so", "caller"))
+            cxx = os.getenv("CXX", "c++")
+            subprocess.run([cxx, "-std=c++23", source / "oni_reference_init.cpp", "-lz", "-ldl",
+                            "-o", driver], check=True)
+            subprocess.run([cxx, "-std=c++23", "-shared", "-fPIC", "-pthread", "-DTEST_REFERENCE_BORDER",
+                            source / "tests/reference_init_backend.cpp", "-o", lib], check=True)
+            subprocess.run([cxx, "-std=c++23", source / "tests/room_capture.cpp", lib, "-lz",
+                            "-o", caller], check=True)
+            for mode in ("truncated", "skip-snapshot", "bad-start", "short", "extra"):
+                target = root / mode
+                result = subprocess.run([caller, target, mode], capture_output=True)
+                self.assertEqual(result.returncode, 1, (mode, result.stderr))
+                self.assertFalse((target / "index.json").exists(), mode)
+
+            capture = root / "complete"
+            subprocess.run([caller, capture, "ok"], check=True, capture_output=True)
+            batch, initial, frame, snapshot, counts, events = (
+                capture / name for name in ("allocation.onimsg", "initial.simsave", "frame.onimsg",
+                                            "1.simsave", "frame-probe.json", "solid-events.json"))
+            self.assertEqual(snapshot.read_bytes(), initial.read_bytes())
+            self.assertEqual(probe_counts(capture), [0, 1])
+            self.assertEqual([len(b) for b in solid_batches(capture)], [2, 1])
+            manifest = capture / "session.json"
+            record = session_manifest(lib, batch, initial, frame, snapshot, counts, events)
+            manifest.write_text(json.dumps(record))
+            result = subprocess.run([
+                sys.executable, source / "reference_smoke.py", lib, root / "replay",
+                "--driver", driver, "--save-tool", os.environ["ONI_SAVE"],
+                "--allocation", batch, "3", "2", "--probe", initial, frame, "--solid-events",
+                "--recorded-index", capture / "index.json", "--recorded-probe", capture,
+                "--recorded-session", manifest], capture_output=True)
+            self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+            report = json.loads(result.stdout)
+            self.assertEqual(report["verified_session"], record)
+            for key in ("comparison", "recorded_vs_first", "frame_probe", "solid_events"):
+                self.assertEqual(report[key]["status"], "equal")
+            for key in ("frame_probe", "solid_events"):
+                self.assertEqual(report["recorded_probe_vs_first"][key]["status"], "equal")
+
     def test_first_publication(self):
         source = Path(__file__).resolve().parent
         with tempfile.TemporaryDirectory() as tmp:

@@ -377,3 +377,14 @@ probe.write(directory);
 每批 records 必须指向 count 对连续的原生 int32 字段（cell_idx、solid），由调用方保证缓冲区可读且足够长。空批可传 0 和 nullptr。只录计数时构造参数用 false，每次仅传 processed。录制器不解析游戏对象，具体构建的布局仍须确认。
 
 写入已创建的本次实验目录，拒绝覆盖同名文件。写入异常可能留下不完整文件，须丢弃本次输出。仅在成功后用 frame-probe.json 和 solid-events.json 生成七项清单。合成测试覆盖源缓冲区复用、空批、缺失和多余取数、非法计数及重复写入。
+
+### M2：单房间串行采集与两次独立回放
+
+`room_recorder.hpp` 的 `oni::reference::RoomRecorder` 每次使用新目录。调用方负责初始化后端，在同一会话按下列顺序保存参数和结果。
+
+1. 用 allocation(stride, count, bytes) 保存一批 AllocateCells，用 load(bytes) 保存完整 v15 初态。输入均在后端可能修改前保存。
+2. Load 成功后调用 snapshot(begin, end)。此方法以初态原点自行调用 BeginSave 和 EndSave，采集启动前的第 0 步，不可嵌套在已有保存调用内。
+3. 用 start(payload) 核对四字节全零的 Start，用 frame(regions) 保存一次 NewGameFrame。每次 PrepareGameData 返回后立即调用 fetch(processed, count, records)，共两次。
+4. 后端成功关闭后调用 finish()。仅在全部成功后发布 index.json。发生异常或后端调用失败时放弃该目录，另起会话。用上述 session_manifest 为同一库及该目录的六份数据生成清单。
+
+合成示例见 tests/room_capture.cpp 和 test_reference_init.py 的 test_room_capture_and_replay。独立调用方与两次回放加载同一合成动态库，核对带非零原点的 3×2 房间、首份快照、取数计数与有序事件。测试未接入游戏，也未采集 Start 之后的格子快照。
