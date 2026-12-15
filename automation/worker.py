@@ -18,14 +18,33 @@ PREFIX = '[oni-v1] '
 REV = os.getenv('ONI_REVISION', 'local')
 
 
+def github_error(stderr):
+    message = stderr.lower()
+    if 'rate limit' in message or 'http 429' in message:
+        return 'GitHub rate limit reached'
+    if 'http 401' in message or 'gh auth login' in message:
+        return 'authentication required'
+    if 'http 403' in message:
+        return 'access forbidden (HTTP 403)'
+    if 'http 404' in message:
+        return 'resource missing or inaccessible (HTTP 404)'
+    if any(term in message for term in ('timeout', 'timed out', 'dial tcp', 'tls:',
+                                        'connection reset', 'eof', 'no such host')):
+        return 'network or TLS failure'
+    return 'GitHub CLI request failed'
+
+
 def api(path, method='GET', **data):
     args = ['gh', 'api', '--hostname', 'github.com', '--method', method, path]
     if data:
         args += ['--input', '-']
-    p = subprocess.run(args, input=json.dumps(data) if data else '', text=True,
-                       capture_output=True, timeout=45)
+    try:
+        p = subprocess.run(args, input=json.dumps(data) if data else '', text=True,
+                           capture_output=True, timeout=45)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f'GitHub {method} {path}: request timed out') from None
     if p.returncode:
-        raise RuntimeError(f'GitHub {method} {path} failed. Check gh auth status and repository access.')
+        raise RuntimeError(f'GitHub {method} {path}: {github_error(p.stderr)}')
     return json.loads(p.stdout)
 
 
