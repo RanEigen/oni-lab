@@ -6,6 +6,11 @@
   outputs = { self, nixpkgs, ... }:
     let
       system = "x86_64-linux";
+      installRevision = builtins.getEnv "ONI_BUILD_REVISION";
+      revision = self.rev or (
+        if builtins.match "[0-9a-f]{40}" installRevision != null
+        then installRevision else "unversioned"
+      );
       pkgs = nixpkgs.legacyPackages.${system};
     in
     {
@@ -15,7 +20,7 @@
           name = "oni-worker";
           runtimeInputs = with pkgs; [ python3 gh mono binutils stdenv.cc rustc codex ];
           text = ''
-            export ONI_REVISION=${self.rev or "unversioned"}
+            export ONI_REVISION=${revision}
             exec python3 -I ${self.outPath}/automation/worker.py "$@"
           '';
         };
