@@ -7,6 +7,31 @@ from unittest.mock import patch
 from automation import worker as w
 
 
+class GitHubErrors(unittest.TestCase):
+    @patch.object(w.subprocess, 'run')
+    def test_sanitized_diagnostics(self, run):
+        for stderr, reason in [
+            ('net/http: TLS handshake timeout', 'network or TLS failure'),
+            ('Post "https://api.github.com/graphql": EOF', 'network or TLS failure'),
+            ('gh: Bad credentials (HTTP 401)', 'authentication required'),
+            ('gh auth login', 'authentication required'),
+            ('gh: Forbidden (HTTP 403)', 'access forbidden (HTTP 403)'),
+            ('API rate limit exceeded (HTTP 403)', 'GitHub rate limit reached'),
+            ('gh: Not Found (HTTP 404)', 'resource missing or inaccessible (HTTP 404)'),
+            ('unknown', 'GitHub CLI request failed'),
+        ]:
+            with self.subTest(stderr=stderr):
+                run.return_value = w.subprocess.CompletedProcess([], 1, 'private output',
+                                                                 stderr + ' private detail')
+                with self.assertRaises(RuntimeError) as error:
+                    w.api('user')
+                self.assertEqual(str(error.exception), 'GitHub GET user: ' + reason)
+        run.side_effect = w.subprocess.TimeoutExpired(['private detail'], 45)
+        with self.assertRaises(RuntimeError) as error:
+            w.api('user')
+        self.assertEqual(str(error.exception), 'GitHub GET user: request timed out')
+
+
 class Queue(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
