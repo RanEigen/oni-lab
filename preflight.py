@@ -38,6 +38,38 @@ def sim_import_rows(managed):
     return [row.strip() for row in rows if module.search(row)]
 
 
+def callback_return_check(managed, imports):
+    """Compare only the Initialize delegate return type with the reference driver."""
+    pattern = r"::[^ (]+\(class ([^() ]+)\)\s+\d+\s+\(SIM_Initialize (?:lib)?simdll(?:\.so|\.dll)?\)$"
+    entries = [row for row in imports if re.search(r"\(SIM_Initialize\s", row)]
+    match = re.search(pattern, entries[0], re.I) if len(entries) == 1 else None
+    if not match:
+        return "unknown"
+    # monodis --method headings abbreviate nested types. Use the full TypeDef
+    # name and its method-index range so a namesake cannot supply Invoke.
+    types = []
+    for row in command_lines("monodis", "--typedef", managed):
+        item = re.match(r"^\d+: (.*?) \(flist=\d+, mlist=(\d+),", row)
+        if item:
+            types.append((item[1], int(item[2])))
+        elif re.match(r"^\d+:", row):
+            return "unknown"
+    indices = [i for i, (name, _) in enumerate(types) if name == match[1]]
+    if len(indices) != 1:
+        return "unknown"
+    index = indices[0]
+    start = types[index][1]
+    end = types[index + 1][1] if index + 1 < len(types) else None
+    returns = []
+    for row in command_lines("monodis", "--method", managed):
+        method = re.match(r"^(\d+): instance default (.+?) Invoke \(", row)
+        if method and start <= int(method[1]) and (end is None or int(method[1]) < end):
+            returns.append(method[2])
+    if len(returns) != 1:
+        return "unknown"
+    return "matches" if returns[0] == "void" else "differs"
+
+
 def elf_exports(path):
     with path.open("rb") as stream:
         if stream.read(4) != b"\x7fELF":
@@ -73,14 +105,18 @@ def match_imports(rows, libraries):
     return matches
 
 
-def inspect(game, save, interfaces=False):
+def inspect(game, save, interfaces=False, reference_callback=False):
     report = {"missing": [], "game_directory": str(game), "simulation_libraries": []}
     data = game / "OxygenNotIncluded_Data"
     managed = data / "Managed" / "Assembly-CSharp.dll"
     if managed.is_file():
         report["managed_assembly"] = artifact(managed)
-        if interfaces:
-            report["sim_pinvoke_rows"] = sim_import_rows(managed)
+        if interfaces or reference_callback:
+            imports = sim_import_rows(managed)
+            if interfaces:
+                report["sim_pinvoke_rows"] = imports
+            if reference_callback:
+                report["reference_callback_return"] = callback_return_check(managed, imports)
     else:
         report["missing"].append("Assembly-CSharp.dll")
     plugins = data / "Plugins"
@@ -113,11 +149,13 @@ def main():
     p.add_argument("--save", type=Path, help="initial .sav file")
     p.add_argument("--interfaces", action="store_true",
                    help="include SimDLL P/Invoke rows and Linux ELF dynamic exports")
+    p.add_argument("--reference-callback", action="store_true",
+                   help="compare the managed initialization callback return type with the reference driver")
     args = p.parse_args()
     roots = [Path.home() / path / "steamapps/common/OxygenNotIncluded" for path in
              (".local/share/Steam", ".steam/steam", ".var/app/com.valvesoftware.Steam/.local/share/Steam")]
     game = args.game_dir or next((r for r in roots if r.is_dir()), roots[0])
-    report = inspect(game, args.save, args.interfaces)
+    report = inspect(game, args.save, args.interfaces, args.reference_callback)
     print(json.dumps(report, indent=2, ensure_ascii=False))
     return 1 if report["missing"] else 0
 

@@ -82,3 +82,19 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual(malformed, {"row": rows[2], "status": "unparsed"})
             self.assertEqual(report["sim_pinvoke_rows"], rows)
             self.assertNotIn("sim_import_matches", inspect(game, None))
+
+    def test_reference_callback_scope_and_unknown(self):
+        from unittest.mock import patch
+        from preflight import callback_return_check
+        imports = ["1: void class Fixture::Init(class Fixture/Callback) 256 (SIM_Initialize SimDLL)"]
+        types = ["1: Fixture/Callback (flist=1, mlist=1, flags=0)",
+                 "2: Other/Callback (flist=1, mlist=3, flags=0)"]
+        for result, methods in [
+            ("matches", ["2: instance default void Invoke (int32 x)"]),
+            ("differs", ["2: instance default int32 Invoke (int32 x)"]),
+            ("unknown", []),
+        ]:
+            with self.subTest(result=result), patch("preflight.command_lines", side_effect=[
+                    types, methods + ["3: instance default void Invoke (int32 x)"]]):
+                self.assertEqual(callback_return_check(Path("fixture.dll"), imports), result)
+        self.assertEqual(callback_return_check(Path("fixture.dll"), imports * 2), "unknown")
