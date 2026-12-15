@@ -80,14 +80,14 @@ class ReferenceInitTests(unittest.TestCase):
             expected[29] = 42
             self.assertEqual(second.read_bytes(), expected)
 
-            def replay(name, code):
+            def replay(name, code, *options):
                 result = subprocess.run([
                     sys.executable, source / "reference_smoke.py", lib, root / name,
                     "--driver", driver, "--save-tool", os.environ["ONI_SAVE"],
                     "--allocation", post / batch.name, "3", "2", "--probe", post / initial.name,
                     post / frame.name, "--solid-events", "--recorded-index", post / "index.json",
                     "--recorded-probe", post, "--recorded-session", manifest,
-                    "--post-fetch-snapshot"], capture_output=True)
+                    "--post-fetch-snapshot", *options], capture_output=True)
                 self.assertEqual(result.returncode, code, (result.stdout, result.stderr))
                 return json.loads(result.stdout) if code != 2 else None
 
@@ -96,6 +96,31 @@ class ReferenceInitTests(unittest.TestCase):
                 manifest.write_text(json.dumps(session_manifest(lib, *paths, post_fetch=second)))
 
             replay("wrong-version", 2)
+            seal()
+            audit = replay("audit", 0, "--verify-only", "--driver", root / "missing",
+                           "--save-tool", root / "missing")
+            self.assertEqual((audit["status"], audit["replayed"]), ("verified", False))
+            self.assertEqual(audit["recording"], dict(allocation_records=1, frame_regions=1,
+                                                     publications=2, events_per_fetch=[2, 1]))
+            self.assertFalse((root / "audit/first.log").exists())
+            # Even a matching manifest cannot make inconsistent capture data valid.
+            for name, path, offset in [
+                ("bad-origin", second, 20),
+                ("bad-layout", post / initial.name, 12),
+                ("bad-crc", post / frame.name, -1),
+                ("bad-kind", post / batch.name, 8),
+                ("bad-counts", post / counts.name, 0),
+                ("bad-events", post / events.name, 0),
+            ]:
+                with self.subTest(name=name):
+                    original = path.read_bytes()
+                    damaged = bytearray(original)
+                    damaged[offset] ^= 1
+                    path.write_bytes(damaged)
+                    seal()
+                    replay(name, 2)
+                    self.assertFalse((root / name / "first.log").exists())
+                    path.write_bytes(original)
             seal()
             verified = replay("two", 0)
             for key in ("comparison", "recorded_vs_first"):
@@ -282,6 +307,11 @@ class ReferenceInitTests(unittest.TestCase):
             expected = session_manifest(*files)
             manifest.write_text(json.dumps(expected))
             strict = (*opts, "--allocation", allocation, "4", "4", "--recorded-session", manifest)
+            audit = smoke(padded, root / "audit", *strict, "--verify-only")
+            self.assertEqual(audit.returncode, 0, audit.stderr)
+            self.assertEqual(json.loads(audit.stdout)["recording"]["frame_regions"], 2)
+            self.assertFalse((root / "audit/first.log").exists())
+            self.assertEqual(smoke(padded, root / "no-manifest", "--verify-only").returncode, 2)
             checked = smoke(padded, root / "session", *strict)
             self.assertEqual(checked.returncode, 0, checked.stderr)
             self.assertEqual(json.loads(checked.stdout)["verified_session"], expected)

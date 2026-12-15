@@ -8,6 +8,7 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+import zlib
 
 from oni_lab import diff_snapshots, digest, dump, integer, keys, require, snapshot_index, unique
 
@@ -85,9 +86,57 @@ def read_session(path, post_fetch=False):
     return manifest
 
 
+def message_records(path, kind, stride):
+    """One pointer-free ONIMSG01 frame, as consumed by the reference driver."""
+    with path.open("rb") as stream:
+        header = stream.read(20)
+        require(len(header) == 20, f"{path.name}: truncated message")
+        magic, message, refs, size = struct.unpack("<8sIII", header)
+        require(magic == b"ONIMSG01" and message == kind and refs == 0,
+                f"{path.name}: unexpected message header")
+        require(0 < size <= 64 * 1024**2 and size % stride == 0,
+                f"{path.name}: invalid payload length")
+        crc = zlib.crc32(header[8:])
+        remaining = size
+        while remaining:
+            chunk = stream.read(min(remaining, 65536))
+            require(chunk, f"{path.name}: truncated payload")
+            remaining -= len(chunk)
+            crc = zlib.crc32(chunk, crc)
+        require(stream.read(5) == struct.pack("<I", crc),
+                f"{path.name}: invalid checksum or trailing bytes")
+    return size // stride
+
+
+def grid_header(path):
+    with path.open("rb") as stream:
+        header = stream.read(29)
+    require(len(header) == 29, f"{path.name}: truncated grid")
+    magic, version, width, height, x, y = struct.unpack_from("<8sIIIii", header)
+    require(magic == b"SIMSAVE\0" and version == 15, f"{path.name}: expected SIMSAVE v15")
+    return dict(width=width, height=height, bytes=path.stat().st_size), (x, y)
+
+
+def check_room(batch, initial, frame, baseline, staged, expected):
+    allocations = message_records(batch, 1092408308, 10)
+    regions = message_records(frame, 3519640899, 28)
+    layout, origin = grid_header(initial)
+    require(layout == expected and layout["bytes"] <= 512 * 1024**2,
+            "initial grid does not match padded room layout or exceeds size limit")
+    for row in staged:
+        snapshot = baseline / row["snapshot"]
+        shape, start = grid_header(snapshot)
+        require(shape == layout, f"{snapshot.name}: inconsistent grid layout")
+        require(start == origin, f"{snapshot.name}: inconsistent grid origin")
+    probe_counts(baseline)
+    events = solid_batches(baseline)
+    return dict(allocation_records=allocations, frame_regions=regions, publications=len(staged),
+                events_per_fetch=[len(batch) for batch in events])
+
+
 def run(library, output, driver, save_tool, probe_inputs=None, solid_events=False, allocation=None,
         recorded_index=None, recorded_probe=None, recorded_library_sha256=None, recorded_session=None,
-        post_fetch=False):
+        post_fetch=False, verify_only=False):
     source = Path(__file__).resolve().parent / "examples/allocate-4x4.onimsg"
     width, height = 4, 4
     case = "allocate-4x4"
@@ -104,6 +153,7 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
     require(not solid_events or probe_inputs, "--solid-events requires --probe INITIAL FRAME")
     require(recorded_probe is None or probe_inputs, "--recorded-probe requires --probe INITIAL FRAME")
     require(not post_fetch or recorded_session is not None, "post-fetch snapshot requires --recorded-session")
+    require(not verify_only or recorded_session is not None, "--verify-only requires --recorded-session")
     steps = [0, 1] if post_fetch else [0]
     if recorded_session is not None:
         require(all((allocation, probe_inputs, recorded_index, recorded_probe, solid_events)),
@@ -171,7 +221,10 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
         for key in SESSION_FIELDS + ((POST_FIELD,) if post_fetch else ()):
             if actual[key] != manifest[key]:
                 return dict(status="different", check=key, expected=manifest[key], actual=actual[key])
+        report["recording"] = check_room(batch, initial, frame, baseline, staged, expected)
         report["verified_session"] = manifest
+        if verify_only:
+            return dict(report, status="verified", replayed=False)
     indexes = []
     for name in ("first", "repeat"):
         directory = output / name
@@ -182,12 +235,7 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
         require([row["step"] for row in entries] == steps, "unexpected replay publication steps")
         for row in entries:
             path = directory / row["snapshot"]
-            with path.open("rb") as stream:
-                header = stream.read(20)
-            require(len(header) == 20, f"{name}: truncated snapshot")
-            magic, version, width, height = struct.unpack("<8sIII", header)
-            require(magic == b"SIMSAVE\0" and version == 15, f"{name}: expected SIMSAVE v15")
-            layout = {"width": width, "height": height, "bytes": path.stat().st_size}
+            layout, _ = grid_header(path)
             if layout != expected:
                 return dict(report, status="different", run=name, publication=row["publication"],
                             expected=expected, actual=layout)
@@ -237,12 +285,14 @@ def main():
                         help="require the fingerprint of the simulation library used for recording")
     parser.add_argument("--post-fetch-snapshot", action="store_true",
                         help="use v2 and save after both fetches (requires a safe backend boundary)")
+    parser.add_argument("--verify-only", action="store_true",
+                        help="stage and validate a recorded session without loading the library or running tools")
     parser.add_argument("--recorded-session", type=Path, metavar="MANIFEST",
                         help="verify recorded session fingerprints before launching the driver")
     args = parser.parse_args()
     report = run(args.library, args.output, args.driver, args.save_tool, args.probe, args.solid_events,
                  args.allocation, args.recorded_index, args.recorded_probe, args.recorded_library_sha256,
-                 args.recorded_session, args.post_fetch_snapshot)
+                 args.recorded_session, args.post_fetch_snapshot, args.verify_only)
     print(dump(report))
     return int(report["status"] == "different")
 

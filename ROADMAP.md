@@ -402,3 +402,19 @@ probe.write(directory);
 尺寸及原点一致时，按位比较九个字段。affected_cells 对格子去重，changed_by_field 逐字段计数。padded_bounds 给出包含所有变化格子的最小矩形，坐标从含边框网格的 (0,0) 开始，最大值也在范围内。仅头部标志变化时，整块仍判为不同，但格子变化为零，矩形为 null。尺寸或原点不同则 grid.status 为 unaligned，不给出格子统计。
 
 合成验收在第二次发布改动两个格子的三个字段，检查首个温度差异、去重计数和范围。尚无原版观测。
+
+### M2：不加载模拟库的录制检查
+
+在完整的单房间命令中加 `--verify-only`。例如在实验目录的上一级检查内宽 3、内高 2 的 v1 录制：
+
+```sh
+python3 reference_smoke.py "$LIBRARY" new-check \
+  --allocation capture/allocation.onimsg 3 2 \
+  --probe capture/initial.simsave capture/frame.onimsg --solid-events \
+  --recorded-index capture/index.json --recorded-probe capture \
+  --recorded-session capture/session.json --verify-only
+```
+
+双快照 v2 仍须加 `--post-fetch-snapshot`。检查会把输入副本写入新目录，仅读取库文件计算指纹，不启动驱动或 oni-save。请将副本与报告留在本机。成功返回 0 和 `status=verified, replayed=false`，指纹不符返回 1，格式错误返回 2。
+
+使用会话清单的正常回放也会先检查分配和帧消息的编号、引用数、记录长度、CRC 和文件结尾，核对初态与各次快照的 v15 格式、带边框尺寸、长度及原点，并解析两次取数和事件。多条分配的最终尺寸仍由调用方提供。检查不证明游戏来源、ABI 或运行时同步安全，也未验证原版回放一致性。
