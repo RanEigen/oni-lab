@@ -68,12 +68,13 @@ void probe_frame(HandleMessage handle, oni::capture::Bytes& regions,
 int main(int argc, char** argv) try {
     using namespace oni::reference;
     const auto mode = argc >= 8 ? std::string_view(argv[7]) : std::string_view{};
-    const bool solid = mode == "--probe-solid-events";
+    const bool post_fetch = argc == 9 && mode == "--probe-solid-snapshot";
+    const bool solid = post_fetch || mode == "--probe-solid-events";
     const bool probe = (argc == 8 || argc == 9) && (mode == "--probe-frame" || solid);
     const bool start = (argc == 7 || probe) && std::string_view(argv[6]) == "--start";
     const bool load = (argc == 6 || start) && std::string_view(argv[4]) == "--load";
     if (argc != 4 && !load)
-        throw std::runtime_error("usage: oni-reference-init LIBRARY BATCH NEW_DIRECTORY [--load INITIAL.simsave [--start [--probe-frame|--probe-solid-events [FRAME.onimsg]]]]");
+        throw std::runtime_error("usage: oni-reference-init LIBRARY BATCH NEW_DIRECTORY [--load INITIAL.simsave [--start [--probe-frame|--probe-solid-events [FRAME.onimsg]|--probe-solid-snapshot FRAME.onimsg]]]");
     std::optional<oni::simsave::Save> initial;
     if (load) initial = oni::simsave::read_initial_grid(argv[5]);
     oni::capture::Bytes regions;
@@ -121,6 +122,7 @@ int main(int argc, char** argv) try {
                 if (!handle_message(start_id, payload.size(), payload.data()))
                     throw std::runtime_error("reference Start returned null");
                 if (probe) probe_frame(handle_message, regions, observations, solid);
+                if (post_fetch) recorder.publish(1, begin, end, origin_x, origin_y);
             }
         }
         if (probe) observations.write(argv[3]);

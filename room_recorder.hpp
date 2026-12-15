@@ -9,7 +9,7 @@
 
 namespace oni::reference {
 class RoomRecorder {
-    enum class Stage { allocation, load, snapshot, start, frame, first, second, finish, closed };
+    enum class Stage { allocation, load, snapshot, start, frame, first, second, after_fetch, finish, closed };
     Stage stage_ = Stage::allocation;
     std::filesystem::path directory_;
     SnapshotRecorder snapshots_;
@@ -80,8 +80,13 @@ public:
              [&] { probe_.record(processed, count, records); });
     }
 
+    // Step 1 counts submitted frames, not confirmed simulation ticks.
+    void post_fetch_snapshot(BeginSave begin, EndSave end) {
+        step(Stage::finish, Stage::after_fetch, [&] { snapshots_.publish(1, begin, end, x_, y_); });
+    }
+
     void finish() {
-        step(Stage::finish, Stage::closed, [&] {
+        step(stage_ == Stage::after_fetch ? Stage::after_fetch : Stage::finish, Stage::closed, [&] {
             probe_.write(directory_);
             snapshots_.finish(); // Publish index.json last.
         });

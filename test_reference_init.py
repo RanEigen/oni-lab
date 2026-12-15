@@ -42,7 +42,7 @@ class ReferenceInitTests(unittest.TestCase):
                             source / "tests/reference_init_backend.cpp", "-o", lib], check=True)
             subprocess.run([cxx, "-std=c++23", source / "tests/room_capture.cpp", lib, "-lz",
                             "-o", caller], check=True)
-            for mode in ("truncated", "skip-snapshot", "bad-start", "short", "extra"):
+            for mode in ("truncated", "skip-snapshot", "bad-start", "short", "extra", "duplicate"):
                 target = root / mode
                 result = subprocess.run([caller, target, mode], capture_output=True)
                 self.assertEqual(result.returncode, 1, (mode, result.stderr))
@@ -72,6 +72,43 @@ class ReferenceInitTests(unittest.TestCase):
                 self.assertEqual(report[key]["status"], "equal")
             for key in ("frame_probe", "solid_events"):
                 self.assertEqual(report["recorded_probe_vs_first"][key]["status"], "equal")
+
+            post = root / "post"
+            subprocess.run([caller, post, "post"], check=True, capture_output=True)
+            second = post / "2.simsave"
+            expected = bytearray(initial.read_bytes())
+            expected[29] = 42
+            self.assertEqual(second.read_bytes(), expected)
+
+            def replay(name, code):
+                result = subprocess.run([
+                    sys.executable, source / "reference_smoke.py", lib, root / name,
+                    "--driver", driver, "--save-tool", os.environ["ONI_SAVE"],
+                    "--allocation", post / batch.name, "3", "2", "--probe", post / initial.name,
+                    post / frame.name, "--solid-events", "--recorded-index", post / "index.json",
+                    "--recorded-probe", post, "--recorded-session", manifest,
+                    "--post-fetch-snapshot"], capture_output=True)
+                self.assertEqual(result.returncode, code, (result.stdout, result.stderr))
+                return json.loads(result.stdout) if code != 2 else None
+
+            def seal():
+                paths = [post / p.name for p in (batch, initial, frame, snapshot, counts, events)]
+                manifest.write_text(json.dumps(session_manifest(lib, *paths, post_fetch=second)))
+
+            replay("wrong-version", 2)
+            seal()
+            verified = replay("two", 0)
+            for key in ("comparison", "recorded_vs_first"):
+                self.assertEqual(verified[key], {"status": "equal", "publications": 2})
+            expected[29] ^= 1
+            second.write_bytes(expected)
+            self.assertEqual(replay("tampered", 1)["check"], "post_fetch_sha256")
+            self.assertFalse((root / "tampered/first.log").exists())
+            seal()
+            mismatch = replay("changed", 1)
+            self.assertEqual(mismatch["comparison"]["status"], "equal")
+            delta = mismatch["recorded_vs_first"]
+            self.assertEqual((delta["publication"], delta["step"]), (2, 1))
 
     def test_first_publication(self):
         source = Path(__file__).resolve().parent

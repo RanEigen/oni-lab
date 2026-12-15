@@ -388,3 +388,9 @@ probe.write(directory);
 4. 后端成功关闭后调用 finish()。仅在全部成功后发布 index.json。发生异常或后端调用失败时放弃该目录，另起会话。用上述 session_manifest 为同一库及该目录的六份数据生成清单。
 
 合成示例见 tests/room_capture.cpp 和 test_reference_init.py 的 test_room_capture_and_replay。独立调用方与两次回放加载同一合成动态库，核对带非零原点的 3×2 房间、首份快照、取数计数与有序事件。测试未接入游戏，也未采集 Start 之后的格子快照。
+
+### M2：可选的第二次取数后快照（合成后端）
+
+仅当后端能保证此时可同步保存时使用。第二次 fetch 完成后、Shutdown 前调用一次 `room.post_fetch_snapshot(SIM_BeginSave, SIM_EndSave)`，关闭后照常 finish。索引中第 1 次发布为启动前快照，第 2 次发布为取数后快照。step=1 表示已提交一帧，不代表模拟线程已完成一个 tick。尚未确认原版在此处可安全保存。
+
+录制端调用 `session_manifest(library, batch, initial, frame, snapshot, counts, events, post_fetch=directory / "2.simsave")`，得到含第八项指纹的 oni-room-v2。原有完整回放命令另加 `--post-fetch-snapshot`。默认仍用 v1，不会自动增加保存调用。新模式在驱动启动前核对两次发布的顺序和指纹，再分别比较录制与第一次回放、两次独立回放。合成夹具只在第二次取数后改变格子数据，用于验证差异定位。

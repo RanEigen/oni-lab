@@ -54,6 +54,8 @@ int main(int argc, char** argv) try {
             std::memcpy(&events, update + 104, sizeof(events));
             room.fetch(processed, count, events);
         }
+        if (mode == "post" || mode == "duplicate") room.post_fetch_snapshot(SIM_BeginSave, SIM_EndSave);
+        if (mode == "duplicate") room.post_fetch_snapshot(SIM_BeginSave, SIM_EndSave);
         if (mode == "extra") room.fetch(2, 0, nullptr);
     }
     room.finish();

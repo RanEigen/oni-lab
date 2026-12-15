@@ -59,18 +59,26 @@ SESSION_FIELDS = ("library_sha256", "batch_sha256", "initial_sha256", "frame_sha
                   "recorded_snapshot_sha256", "counts_sha256", "events_sha256")
 
 
-def session_manifest(library, batch, initial, frame, snapshot, counts, events):
+POST_FIELD = "post_fetch_sha256"
+
+
+def session_manifest(library, batch, initial, frame, snapshot, counts, events, *, post_fetch=None):
     """Call at capture completion, before moving any files off the recorder."""
     files = (library, batch, initial, frame, snapshot, counts, events)
     hashes = {key: digest(Path(path)) for key, path in zip(SESSION_FIELDS, files, strict=True)}
+    if post_fetch is not None:
+        hashes[POST_FIELD] = digest(Path(post_fetch))
+        return dict(format="oni-room-v2", **hashes)
     return dict(format="oni-room-v1", **hashes)
 
 
-def read_session(path):
+def read_session(path, post_fetch=False):
     manifest = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
-    keys(manifest, "format " + " ".join(SESSION_FIELDS))
-    require(manifest["format"] == "oni-room-v1", "unsupported recorded session format")
-    for key in SESSION_FIELDS:
+    fields = SESSION_FIELDS + ((POST_FIELD,) if post_fetch else ())
+    keys(manifest, "format " + " ".join(fields))
+    require(manifest["format"] == ("oni-room-v2" if post_fetch else "oni-room-v1"),
+            "unsupported recorded session format")
+    for key in fields:
         value = manifest[key]
         require(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value),
                 f"invalid recorded session fingerprint: {key}")
@@ -78,7 +86,8 @@ def read_session(path):
 
 
 def run(library, output, driver, save_tool, probe_inputs=None, solid_events=False, allocation=None,
-        recorded_index=None, recorded_probe=None, recorded_library_sha256=None, recorded_session=None):
+        recorded_index=None, recorded_probe=None, recorded_library_sha256=None, recorded_session=None,
+        post_fetch=False):
     source = Path(__file__).resolve().parent / "examples/allocate-4x4.onimsg"
     width, height = 4, 4
     case = "allocate-4x4"
@@ -94,11 +103,13 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
                 "bytes": 29 + 36 * padded_width * padded_height}
     require(not solid_events or probe_inputs, "--solid-events requires --probe INITIAL FRAME")
     require(recorded_probe is None or probe_inputs, "--recorded-probe requires --probe INITIAL FRAME")
+    require(not post_fetch or recorded_session is not None, "post-fetch snapshot requires --recorded-session")
+    steps = [0, 1] if post_fetch else [0]
     if recorded_session is not None:
         require(all((allocation, probe_inputs, recorded_index, recorded_probe, solid_events)),
                 "--recorded-session requires --allocation, --probe, --recorded-index, "
                 "--recorded-probe and --solid-events")
-        manifest = read_session(recorded_session)
+        manifest = read_session(recorded_session, post_fetch)
         if recorded_library_sha256 is not None:
             require(recorded_library_sha256.lower() == manifest["library_sha256"],
                     "conflicting recorded library fingerprints")
@@ -131,19 +142,23 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
         report["recorded_probe_sha256"] = {name: digest(baseline / name) for name in names}
     if recorded_index is not None:
         entries = snapshot_index(recorded_index)
-        require(len(entries) == 1 and entries[0]["step"] == 0,
-                "expected one recorded step-zero publication")
-        snapshot = baseline / "1.simsave"
-        shutil.copyfile(recorded_index.parent / entries[0]["snapshot"], snapshot)
+        require([row["step"] for row in entries] == steps, "unexpected recorded publication steps")
+        staged = []
+        for row, field in zip(entries, ("recorded_snapshot_sha256", POST_FIELD)):
+            snapshot = baseline / f"{row['publication']}.simsave"
+            shutil.copyfile(recorded_index.parent / row["snapshot"], snapshot)
+            staged.append(dict(row, snapshot=snapshot.name))
+            report[field] = digest(snapshot)
         baseline_index = baseline / "index.json"
-        baseline_index.write_text(dump([dict(entries[0], snapshot=snapshot.name)]) + "\n")
-        report["recorded_snapshot_sha256"] = digest(snapshot)
+        baseline_index.write_text(dump(staged) + "\n")
     extra = []
     if probe_inputs:
         initial, frame = output / "initial.simsave", output / "frame.onimsg"
         for source, destination in zip(probe_inputs, (initial, frame)):
             shutil.copyfile(source, destination)
         mode = "--probe-solid-events" if solid_events else "--probe-frame"
+        if post_fetch:
+            mode = "--probe-solid-snapshot"
         extra = ["--load", initial, "--start", mode, frame]
         report.update(case=case + "-frame-probe", initial_sha256=digest(initial),
                       frame_sha256=digest(frame), input_source=("caller-supplied allocation, load and frame"
@@ -153,7 +168,7 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
         probes = report["recorded_probe_sha256"]
         actual = dict(report, counts_sha256=probes["frame-probe.json"],
                       events_sha256=probes["solid-events.json"])
-        for key in SESSION_FIELDS:
+        for key in SESSION_FIELDS + ((POST_FIELD,) if post_fetch else ()):
             if actual[key] != manifest[key]:
                 return dict(status="different", check=key, expected=manifest[key], actual=actual[key])
         report["verified_session"] = manifest
@@ -164,16 +179,18 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
             subprocess.run([driver, library, batch, directory, *extra], stdout=log, check=True)
         index = directory / "index.json"
         entries = snapshot_index(index)
-        require(len(entries) == 1 and entries[0]["step"] == 0, "expected one step-zero publication")
-        path = directory / entries[0]["snapshot"]
-        with path.open("rb") as stream:
-            header = stream.read(20)
-        require(len(header) == 20, f"{name}: truncated snapshot")
-        magic, version, width, height = struct.unpack("<8sIII", header)
-        require(magic == b"SIMSAVE\0" and version == 15, f"{name}: expected SIMSAVE v15")
-        layout = {"width": width, "height": height, "bytes": path.stat().st_size}
-        if layout != expected:
-            return dict(report, status="different", run=name, expected=expected, actual=layout)
+        require([row["step"] for row in entries] == steps, "unexpected replay publication steps")
+        for row in entries:
+            path = directory / row["snapshot"]
+            with path.open("rb") as stream:
+                header = stream.read(20)
+            require(len(header) == 20, f"{name}: truncated snapshot")
+            magic, version, width, height = struct.unpack("<8sIII", header)
+            require(magic == b"SIMSAVE\0" and version == 15, f"{name}: expected SIMSAVE v15")
+            layout = {"width": width, "height": height, "bytes": path.stat().st_size}
+            if layout != expected:
+                return dict(report, status="different", run=name, publication=row["publication"],
+                            expected=expected, actual=layout)
         indexes.append(index)
     comparison = diff_snapshots(*indexes, save_tool)
     report.update(status=comparison["status"], layout=layout, comparison=comparison)
@@ -213,17 +230,19 @@ def main():
     parser.add_argument("--solid-events", action="store_true",
                         help="compare ordered SolidInfo events for both probe fetches")
     parser.add_argument("--recorded-index", type=Path,
-                        help="also compare the first replay with a recorded step-zero snapshot index")
+                        help="compare the first replay with the recorded snapshot sequence")
     parser.add_argument("--recorded-probe", type=Path, metavar="DIRECTORY",
                         help="compare the first replay with recorded frame counts and selected events")
     parser.add_argument("--recorded-library-sha256", metavar="HASH",
                         help="require the fingerprint of the simulation library used for recording")
+    parser.add_argument("--post-fetch-snapshot", action="store_true",
+                        help="use v2 and save after both fetches (requires a safe backend boundary)")
     parser.add_argument("--recorded-session", type=Path, metavar="MANIFEST",
-                        help="verify all seven recorded session fingerprints before launching the driver")
+                        help="verify recorded session fingerprints before launching the driver")
     args = parser.parse_args()
     report = run(args.library, args.output, args.driver, args.save_tool, args.probe, args.solid_events,
                  args.allocation, args.recorded_index, args.recorded_probe, args.recorded_library_sha256,
-                 args.recorded_session)
+                 args.recorded_session, args.post_fetch_snapshot)
     print(dump(report))
     return int(report["status"] == "different")
 

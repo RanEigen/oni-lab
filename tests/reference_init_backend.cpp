@@ -15,7 +15,7 @@ unsigned char update[112];
 std::int32_t records[4];
 bool active, loaded, released;
 std::thread worker;
-std::vector<signed char> block;
+std::vector<signed char> block, state;
 }
 extern "C" {
 void SIM_Initialize(void (*)(int, void**)) { active = true; }
@@ -85,11 +85,17 @@ void* SIM_HandleMessage(int id, int size, signed char* data) {
         size != 29 + 36 * width * height || data[12] != width || data[16] != height)
         return nullptr;
     block.assign(data, data + size);
+    state = block;
     loaded = true;
     return &marker;
 }
 signed char* SIM_BeginSave(int* size, int x, int y) {
     if (!active || !width) return nullptr;
+    if (worker.joinable()) {
+        if (fetches != 2 || !released || state.size() <= 29) return nullptr;
+        block = state;
+        block[29] = 42;
+    }
     if (!block.empty()) {
         // The capture origin comes from BeginSave, independently of the Load bytes.
         std::memcpy(block.data() + 20, &x, 4);
