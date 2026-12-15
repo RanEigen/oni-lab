@@ -100,7 +100,10 @@ class ReferenceInitTests(unittest.TestCase):
             verified = replay("two", 0)
             for key in ("comparison", "recorded_vs_first"):
                 self.assertEqual(verified[key], {"status": "equal", "publications": 2})
-            expected[29] ^= 1
+            # Two fields in padded cell (3, 1) and one in (1, 2) of the 5x4 grid.
+            expected[29 + 16*8 + 4] ^= 1
+            expected[29 + 16*20 + 8*8 + 4] ^= 1
+            expected[29 + 24*20 + 12*11 + 8] ^= 1
             second.write_bytes(expected)
             self.assertEqual(replay("tampered", 1)["check"], "post_fetch_sha256")
             self.assertFalse((root / "tampered/first.log").exists())
@@ -109,6 +112,14 @@ class ReferenceInitTests(unittest.TestCase):
             self.assertEqual(mismatch["comparison"]["status"], "equal")
             delta = mismatch["recorded_vs_first"]
             self.assertEqual((delta["publication"], delta["step"]), (2, 1))
+            snap = delta["snapshot"]
+            self.assertEqual((snap["field"], snap["padded_x"], snap["padded_y"]),
+                             ("temperature", 3, 1))
+            grid = snap["grid"]
+            self.assertEqual((grid["cells"], grid["affected_cells"]), (20, 2))
+            self.assertEqual(grid["padded_bounds"], dict(min_x=1, min_y=1, max_x=3, max_y=2))
+            self.assertEqual({k: v for k, v in grid["changed_by_field"].items() if v},
+                             dict(temperature=1, disease_count=1, wall_temperature=1))
 
     def test_first_publication(self):
         source = Path(__file__).resolve().parent

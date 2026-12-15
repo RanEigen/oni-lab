@@ -122,23 +122,6 @@ void describe_offset(const Save& s, size_t offset) {
     std::cout << ",\"padded_x\":" << index%s.width << ",\"padded_y\":" << index/s.width
               << ",\"field\":\"" << labels[(p%stride)/4] << "\"";
 }
-// Raw v15 snapshots encode their dimensions before the variable-length arrays.
-int compare_blocks(const Save& a, const Save& b) {
-    auto x = a.blob(), y = b.blob();
-    auto [left, right] = std::mismatch(x.begin(), x.end(), y.begin(), y.end());
-    if (left == x.end() && right == y.end()) {
-        std::cout << "{\"sim_block\":\"equal\"}\n";
-        return 0;
-    }
-    check(left != x.end() && right != y.end(), "incompatible block lengths");
-    const auto offset = size_t(left - x.begin());
-    std::cout << "{\"sim_block\":\"different\",\"offset\":" << offset
-              << ",\"expected_byte\":" << unsigned(*left) << ",\"actual_byte\":" << unsigned(*right);
-    describe_offset(a, offset);
-    std::cout << "}\n";
-    return 1;
-}
-
 struct Field {
     std::string_view name;
     size_t section, stride, offset;
@@ -214,13 +197,19 @@ void replay_cell_session(std::istream& in, Apply apply, Publish publish) {
     }
 }
 
-int grid_diff(const Save& a, const Save& b) {
-    check(a.width == b.width && a.height == b.height, "grid dimensions differ");
-    check(little(a.body, 20) == little(b.body, 20) && little(a.body, 24) == little(b.body, 24),
-          "grid origins differ");
+// Raw v15 arrays are comparable only at the same padded dimensions and origin.
+std::string_view grid_mismatch(const Save& a, const Save& b) {
+    if (a.width != b.width || a.height != b.height) return "dimensions";
+    if (little(a.body, 20) != little(b.body, 20) || little(a.body, 24) != little(b.body, 24))
+        return "origin";
+    return {};
+}
+
+int write_grid_diff(const Save& a, const Save& b) {
     const size_t count = size_t(a.width) * a.height;
     std::array<size_t, std::size(grid_fields)> changes{};
     size_t affected = 0;
+    size_t min_x = a.width, min_y = a.height, max_x = 0, max_y = 0;
     for (size_t cell = 0; cell < count; ++cell) {
         bool changed = false;
         for (size_t k = 0; k < changes.size(); ++k) {
@@ -231,7 +220,14 @@ int grid_diff(const Save& a, const Save& b) {
                 changed = true;
             }
         }
-        affected += changed;
+        if (changed) {
+            ++affected;
+            const size_t x = cell % a.width, y = cell / a.width;
+            min_x = std::min(min_x, x);
+            min_y = std::min(min_y, y);
+            max_x = std::max(max_x, x);
+            max_y = std::max(max_y, y);
+        }
     }
     std::cout << R"({"status":")" << (affected ? "different" : "equal") << R"(","cells":)" << count
               << R"(,"affected_cells":)" << affected << R"(,"changed_by_field":{)";
@@ -239,9 +235,48 @@ int grid_diff(const Save& a, const Save& b) {
         if (k) std::cout << ',';
         std::cout << '"' << grid_fields[k].name << "\":" << changes[k];
     }
-    std::cout << "}}\n" << std::flush;
-    check(bool(std::cout), "failed to write grid difference");
+    std::cout << R"(},"padded_bounds":)";
+    if (affected)
+        std::cout << R"({"min_x":)" << min_x << R"(,"min_y":)" << min_y
+                  << R"(,"max_x":)" << max_x << R"(,"max_y":)" << max_y << '}';
+    else
+        std::cout << "null";
+    std::cout << '}';
     return affected ? 1 : 0;
+}
+
+int grid_diff(const Save& a, const Save& b) {
+    auto reason = grid_mismatch(a, b);
+    check(reason != "dimensions", "grid dimensions differ");
+    check(reason != "origin", "grid origins differ");
+    int result = write_grid_diff(a, b);
+    std::cout << '\n' << std::flush;
+    check(bool(std::cout), "failed to write grid difference");
+    return result;
+}
+
+// Raw v15 snapshots encode their dimensions before the variable-length arrays.
+int compare_blocks(const Save& a, const Save& b, bool raw_snapshot = false) {
+    auto x = a.blob(), y = b.blob();
+    auto [left, right] = std::mismatch(x.begin(), x.end(), y.begin(), y.end());
+    if (left == x.end() && right == y.end()) {
+        std::cout << "{\"sim_block\":\"equal\"}\n";
+        return 0;
+    }
+    check(left != x.end() && right != y.end(), "incompatible block lengths");
+    const auto offset = size_t(left - x.begin());
+    std::cout << "{\"sim_block\":\"different\",\"offset\":" << offset
+              << ",\"expected_byte\":" << unsigned(*left) << ",\"actual_byte\":" << unsigned(*right);
+    describe_offset(a, offset);
+    if (raw_snapshot) {
+        std::cout << R"(,"grid":)";
+        if (auto reason = grid_mismatch(a, b); !reason.empty())
+            std::cout << R"({"status":"unaligned","reason":")" << reason << R"("})";
+        else
+            write_grid_diff(a, b);
+    }
+    std::cout << "}\n";
+    return 1;
 }
 
 // Fields in the padded, row-major SIMSAVE v15 grid.
@@ -414,7 +449,7 @@ int compare_field(const Save& a, const Save& b, const Query& q) {
 }
 int main(int argc, char** argv) try {
     if (argc == 4 && std::string_view(argv[1]) == "snapshot-diff")
-        return compare_blocks(read_initial_grid(argv[2]), read_initial_grid(argv[3]));
+        return compare_blocks(read_initial_grid(argv[2]), read_initial_grid(argv[3]), true);
     if (argc == 4 && std::string_view(argv[1]) == "grid-diff")
         return grid_diff(read_initial_grid(argv[2]), read_initial_grid(argv[3]));
     if (argc >= 3 && std::string_view(argv[1]) == "record-cell-session") {

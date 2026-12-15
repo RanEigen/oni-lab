@@ -394,3 +394,11 @@ probe.write(directory);
 仅当后端能保证此时可同步保存时使用。第二次 fetch 完成后、Shutdown 前调用一次 `room.post_fetch_snapshot(SIM_BeginSave, SIM_EndSave)`，关闭后照常 finish。索引中第 1 次发布为启动前快照，第 2 次发布为取数后快照。step=1 表示已提交一帧，不代表模拟线程已完成一个 tick。尚未确认原版在此处可安全保存。
 
 录制端调用 `session_manifest(library, batch, initial, frame, snapshot, counts, events, post_fetch=directory / "2.simsave")`，得到含第八项指纹的 oni-room-v2。原有完整回放命令另加 `--post-fetch-snapshot`。默认仍用 v1，不会自动增加保存调用。新模式在驱动启动前核对两次发布的顺序和指纹，再分别比较录制与第一次回放、两次独立回放。合成夹具只在第二次取数后改变格子数据，用于验证差异定位。
+
+### M2：首个分歧发布的格子统计
+
+`oni-save snapshot-diff` 在裸快照不同时保留首个差异字节，并在同一份结果中增加 grid。通过 reference_smoke.py 查看 recorded_vs_first.snapshot.grid（录制与首次回放）或 comparison.snapshot.grid（两次回放）。仅统计各自首个不同的发布，不跨发布累加。
+
+尺寸及原点一致时，按位比较九个字段。affected_cells 对格子去重，changed_by_field 逐字段计数。padded_bounds 给出包含所有变化格子的最小矩形，坐标从含边框网格的 (0,0) 开始，最大值也在范围内。仅头部标志变化时，整块仍判为不同，但格子变化为零，矩形为 null。尺寸或原点不同则 grid.status 为 unaligned，不给出格子统计。
+
+合成验收在第二次发布改动两个格子的三个字段，检查首个温度差异、去重计数和范围。尚无原版观测。
