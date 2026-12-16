@@ -436,3 +436,7 @@ python3 seal_room.py "$LIBRARY" recordings/room 3 2
 两次回放的输出格式和尺寸检查通过后，reference_smoke.py 分别比较三对结果。原有 comparison、frame_probe 和 solid_events 比较首次与重复回放。提供录制基准时，recorded_vs_first 和 recorded_vs_repeat 分别给出两次回放相对录制快照的结果，recorded_probe_vs_first 和 recorded_probe_vs_repeat 对照取数计数及所选事件。
 
 快照不同也会继续核对取数及事件。每项独立报告首个差异，任一项不同则整体为 different，退出码为 1。使用双快照时，合成测试分别让首次或重复回放在第 2 次发布偏离，同时改变第 2 次取数的计数和第 1 批事件。另测仅格子不同的情形，验证计数与事件一致时仍保留格子分歧。
+
+### M2：核对分配批次末条记录与房间内尺寸
+
+在当前参考布局下，seal_room.py 和 reference_smoke.py 的 --recorded-session（含 --verify-only）会从通过 CRC 校验的 AllocateCells 批次末条记录读取两个小端 i32，逐轴核对内宽和内高。前面的分配允许使用不同尺寸。末条尺寸不符时返回 2，封存时不生成清单，回放时不启动驱动。合成测试覆盖宽高互换、宽度高字节变化及末条记录跨读取边界的情况。原版布局仍需实测。

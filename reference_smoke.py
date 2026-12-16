@@ -87,7 +87,7 @@ def read_session(path, post_fetch=False):
 
 
 def message_records(path, kind, stride):
-    """One pointer-free ONIMSG01 frame, as consumed by the reference driver."""
+    """Return the count and final record of one validated pointer-free ONIMSG01 frame."""
     with path.open("rb") as stream:
         header = stream.read(20)
         require(len(header) == 20, f"{path.name}: truncated message")
@@ -98,14 +98,16 @@ def message_records(path, kind, stride):
                 f"{path.name}: invalid payload length")
         crc = zlib.crc32(header[8:])
         remaining = size
+        last = b""
         while remaining:
             chunk = stream.read(min(remaining, 65536))
             require(chunk, f"{path.name}: truncated payload")
+            last = chunk[-stride:] if len(chunk) >= stride else (last + chunk)[-stride:]
             remaining -= len(chunk)
             crc = zlib.crc32(chunk, crc)
         require(stream.read(5) == struct.pack("<I", crc),
                 f"{path.name}: invalid checksum or trailing bytes")
-    return size // stride
+    return size // stride, last
 
 
 def grid_header(path):
@@ -118,8 +120,11 @@ def grid_header(path):
 
 
 def check_room(batch, initial, frame, baseline, staged, expected):
-    allocations = message_records(batch, 1092408308, 10)
-    regions = message_records(frame, 3519640899, 28)
+    allocations, last = message_records(batch, 1092408308, 10)
+    width, height = struct.unpack_from("<ii", last)
+    require((width + 2, height + 2) == (expected["width"], expected["height"]),
+            f"final AllocateCells dimensions {width}x{height} do not match room interior")
+    regions, _ = message_records(frame, 3519640899, 28)
     layout, origin = grid_header(initial)
     require(layout == expected and layout["bytes"] <= 512 * 1024**2,
             "initial grid does not match padded room layout or exceeds size limit")

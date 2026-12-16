@@ -29,6 +29,49 @@ class FrameProbeTests(unittest.TestCase):
                              [[{"cell_idx": 7, "solid": 0}, {"cell_idx": 7, "solid": 1}], []])
 
 
+class RoomVerificationTests(unittest.TestCase):
+    def test_final_allocation_matches_room(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib = root / "fixture"
+            lib.write_bytes(b"synthetic")
+            initial = root / "initial.simsave"
+            initial.write_bytes(struct.pack("<8sIIIiiB", b"SIMSAVE", 15, 5, 4, 0, 0, 0) + bytes(20 * 36))
+            snapshot = root / "1.simsave"
+            snapshot.write_bytes(initial.read_bytes())
+            index = root / "index.json"
+            index.write_text(json.dumps([dict(publication=1, step=0, snapshot=snapshot.name)]))
+            counts, events = root / "frame-probe.json", root / "solid-events.json"
+            counts.write_text(json.dumps(dict(submitted_frames=1, num_frames_processed=[0, 1])))
+            events.write_text("[[],[]]")
+
+            def write(path, kind, payload):
+                body = struct.pack("<III", kind, 0, len(payload)) + payload
+                path.write_bytes(b"ONIMSG01" + body + struct.pack("<I", zlib.crc32(body)))
+
+            frame, batch = root / "frame.onimsg", root / "allocation.onimsg"
+            write(frame, 3519640899, bytes(28))
+            manifest = root / "session.json"
+
+            def verify(name, payload):
+                write(batch, 1092408308, payload)
+                manifest.write_text(json.dumps(session_manifest(lib, batch, initial, frame, snapshot,
+                                                                counts, events)))
+                return run(lib, root / name, "unused", "unused", probe_inputs=(initial, frame),
+                           solid_events=True, allocation=(batch, 3, 2), recorded_index=index,
+                           recorded_probe=root, recorded_session=manifest, verify_only=True)
+
+            valid = struct.pack("<iiBB", 3, 2, 1, 0)
+            swapped = struct.pack("<iiBB", 2, 3, 0, 1)
+            with self.assertRaisesRegex(ValueError, "final AllocateCells"):
+                verify("swapped", valid + swapped)
+            with self.assertRaisesRegex(ValueError, "final AllocateCells"):
+                verify("high-byte", struct.pack("<iiBB", 259, 2, 0, 0))
+            # Last record straddles the 64 KiB read boundary.
+            result = verify("valid", swapped * 6553 + valid)
+            self.assertEqual(result["recording"]["allocation_records"], 6554)
+
+
 @unittest.skipUnless(os.getenv("ONI_SAVE"), "requires built oni-save")
 class ReferenceInitTests(unittest.TestCase):
     def test_divergent_replays_keep_independent_observations(self):
