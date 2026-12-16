@@ -8,13 +8,241 @@ import tempfile
 import unittest
 import zlib
 from pathlib import Path
+from unittest.mock import patch
 
 from oni_lab import diff_snapshots
-from reference_smoke import compare_probes, compare_solid_events
+from reference_smoke import (compare_probes, compare_solid_events, probe_counts,
+                             run, session_manifest, solid_batches)
+
+
+class FrameProbeTests(unittest.TestCase):
+    def test_capture_borrowed_events(self):
+        source = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "capture"
+            subprocess.run([os.getenv("CXX", "c++"), "-std=c++23", source / "tests/frame_probe.cpp",
+                            "-o", exe], check=True)
+            subprocess.run([exe, root], check=True)
+            self.assertEqual(probe_counts(root), [0, 1])
+            self.assertEqual(solid_batches(root),
+                             [[{"cell_idx": 7, "solid": 0}, {"cell_idx": 7, "solid": 1}], []])
 
 
 @unittest.skipUnless(os.getenv("ONI_SAVE"), "requires built oni-save")
 class ReferenceInitTests(unittest.TestCase):
+    def test_divergent_replays_keep_independent_observations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            library = root / "fixture"
+            library.write_bytes(b"synthetic")
+            recorded = root / "recorded"
+
+            def publish(directory, changed, events):
+                directory.mkdir()
+                block = struct.pack("<8sIIIiiB", b"SIMSAVE", 15, 4, 4, 0, 0, 0) + bytes(16 * 36)
+                for number in (1, 2):
+                    data = bytearray(block)
+                    if number == 2 and changed:
+                        data[33] = 1
+                    (directory / f"{number}.simsave").write_bytes(data)
+                index = [dict(publication=n, step=n-1, snapshot=f"{n}.simsave") for n in (1, 2)]
+                (directory / "index.json").write_text(json.dumps(index))
+                counts = dict(submitted_frames=1, num_frames_processed=[0, 2 if events else 1])
+                (directory / "frame-probe.json").write_text(json.dumps(counts))
+                (directory / "solid-events.json").write_text(json.dumps(
+                    [[dict(cell_idx=5, solid=int(events))], []]))
+
+            publish(recorded, False, False)
+            def message(name, kind, payload):
+                body = struct.pack("<III", kind, 0, len(payload)) + payload
+                path = root / name
+                path.write_bytes(b"ONIMSG01" + body + struct.pack("<I", zlib.crc32(body)))
+                return path
+
+            batch = message("batch", 1092408308, struct.pack("<iiBB", 2, 2, 0, 0))
+            frame = message("frame", 3519640899, bytes(28))
+            initial = recorded / "1.simsave"
+            manifest = session_manifest(library, batch, initial, frame, initial,
+                                        recorded / "frame-probe.json", recorded / "solid-events.json",
+                                        post_fetch=recorded / "2.simsave")
+            (recorded / "session.json").write_text(json.dumps(manifest))
+            real_run = subprocess.run
+            for divergent, events in (("first", True), ("repeat", True), ("first", False)):
+                with self.subTest(divergent=divergent, events=events):
+                    output = root / f"{divergent}-{events}"
+
+                    def driver(args, **kwargs):
+                        if args[0] != "synthetic-driver":
+                            return real_run(args, **kwargs)
+                        changed = args[3].name == divergent
+                        publish(args[3], changed, changed and events)
+                        return subprocess.CompletedProcess(args, 0)
+
+                    with patch("reference_smoke.subprocess.run", side_effect=driver):
+                        result = run(library, output, "synthetic-driver", os.environ["ONI_SAVE"],
+                                     probe_inputs=(initial, frame), solid_events=True,
+                                     allocation=(batch, 2, 2), recorded_index=recorded / "index.json",
+                                     recorded_probe=recorded, recorded_session=recorded / "session.json",
+                                     post_fetch=True)
+                    self.assertEqual(result["status"], "different")
+                    self.assertEqual(result["comparison"]["publication"], 2)
+                    for name in ("first", "repeat"):
+                        grid = result[f"recorded_vs_{name}"]
+                        self.assertEqual(grid["status"], "different" if name == divergent else "equal")
+                        probes = result[f"recorded_probe_vs_{name}"]
+                        status = "different" if name == divergent and events else "equal"
+                        for key in ("frame_probe", "solid_events"):
+                            self.assertEqual(probes[key]["status"], status)
+                            self.assertEqual(result[key]["status"], "different" if events else "equal")
+                    if events:
+                        self.assertEqual(result["frame_probe"]["fetch"], 2)
+                        self.assertEqual(result["solid_events"]["fetch"], 1)
+
+    def test_room_capture_and_replay(self):
+        source = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            driver, lib, caller = (root / name for name in ("driver", "room.so", "caller"))
+            cxx = os.getenv("CXX", "c++")
+            subprocess.run([cxx, "-std=c++23", source / "oni_reference_init.cpp", "-lz", "-ldl",
+                            "-o", driver], check=True)
+            subprocess.run([cxx, "-std=c++23", "-shared", "-fPIC", "-pthread", "-DTEST_REFERENCE_BORDER",
+                            source / "tests/reference_init_backend.cpp", "-o", lib], check=True)
+            subprocess.run([cxx, "-std=c++23", source / "tests/room_capture.cpp", lib, "-lz",
+                            "-o", caller], check=True)
+            for mode in ("truncated", "skip-snapshot", "bad-start", "short", "extra", "duplicate"):
+                target = root / mode
+                result = subprocess.run([caller, target, mode], capture_output=True)
+                self.assertEqual(result.returncode, 1, (mode, result.stderr))
+                self.assertFalse((target / "index.json").exists(), mode)
+
+            capture = root / "complete"
+            subprocess.run([caller, capture, "ok"], check=True, capture_output=True)
+            batch, initial, frame, snapshot, counts, events = (
+                capture / name for name in ("allocation.onimsg", "initial.simsave", "frame.onimsg",
+                                            "1.simsave", "frame-probe.json", "solid-events.json"))
+            self.assertEqual(snapshot.read_bytes(), initial.read_bytes())
+            self.assertEqual(probe_counts(capture), [0, 1])
+            self.assertEqual([len(b) for b in solid_batches(capture)], [2, 1])
+            manifest = capture / "session.json"
+            record = session_manifest(lib, batch, initial, frame, snapshot, counts, events)
+            def finalize(directory, code=0, width=3):
+                result = subprocess.run([sys.executable, source / "seal_room.py", lib, directory,
+                                         str(width), "2"], capture_output=True)
+                self.assertEqual(result.returncode, code, (result.stdout, result.stderr))
+                return json.loads(result.stderr if code else result.stdout)
+
+            self.assertEqual(finalize(capture)["format"], "oni-room-v1")
+            self.assertEqual(json.loads(manifest.read_text()), record)
+            original_manifest = manifest.read_bytes()
+            finalize(capture, 2)
+            self.assertEqual(manifest.read_bytes(), original_manifest)
+            finalize(root / "short", 2)
+            self.assertFalse((root / "short/session.json").exists())
+            result = subprocess.run([
+                sys.executable, source / "reference_smoke.py", lib, root / "replay",
+                "--driver", driver, "--save-tool", os.environ["ONI_SAVE"],
+                "--allocation", batch, "3", "2", "--probe", initial, frame, "--solid-events",
+                "--recorded-index", capture / "index.json", "--recorded-probe", capture,
+                "--recorded-session", manifest], capture_output=True)
+            self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+            report = json.loads(result.stdout)
+            self.assertEqual(report["verified_session"], record)
+            for key in ("comparison", "recorded_vs_first", "frame_probe", "solid_events"):
+                self.assertEqual(report[key]["status"], "equal")
+            for key in ("frame_probe", "solid_events"):
+                self.assertEqual(report["recorded_probe_vs_first"][key]["status"], "equal")
+
+            post = root / "post"
+            subprocess.run([caller, post, "post"], check=True, capture_output=True)
+            second = post / "2.simsave"
+            expected = bytearray(initial.read_bytes())
+            expected[29] = 42
+            self.assertEqual(second.read_bytes(), expected)
+
+            def replay(name, code, *options):
+                result = subprocess.run([
+                    sys.executable, source / "reference_smoke.py", lib, root / name,
+                    "--driver", driver, "--save-tool", os.environ["ONI_SAVE"],
+                    "--allocation", post / batch.name, "3", "2", "--probe", post / initial.name,
+                    post / frame.name, "--solid-events", "--recorded-index", post / "index.json",
+                    "--recorded-probe", post, "--recorded-session", manifest,
+                    "--post-fetch-snapshot", *options], capture_output=True)
+                self.assertEqual(result.returncode, code, (result.stdout, result.stderr))
+                return json.loads(result.stdout) if code != 2 else None
+
+            def seal():
+                paths = [post / p.name for p in (batch, initial, frame, snapshot, counts, events)]
+                manifest.write_text(json.dumps(session_manifest(lib, *paths, post_fetch=second)))
+
+            replay("wrong-version", 2)
+            manifest = post / "session.json"
+            index = post / "index.json"
+            entries = json.loads(index.read_text())
+            for bad in (entries[:1], [entries[0], dict(entries[1], snapshot="../2.simsave")]):
+                index.write_text(json.dumps(bad))
+                finalize(post, 2)
+                self.assertFalse(manifest.exists())
+            index.write_text(json.dumps(entries))
+            finalize(post, 2, width=4)
+            self.assertFalse(manifest.exists())
+            second.write_bytes(expected[:-1])
+            finalize(post, 2)
+            self.assertFalse(manifest.exists())
+            second.write_bytes(expected)
+            self.assertEqual(finalize(post)["format"], "oni-room-v2")
+            audit = replay("audit", 0, "--verify-only", "--driver", root / "missing",
+                           "--save-tool", root / "missing")
+            self.assertEqual((audit["status"], audit["replayed"]), ("verified", False))
+            self.assertEqual(audit["recording"], dict(allocation_records=1, frame_regions=1,
+                                                     publications=2, events_per_fetch=[2, 1]))
+            self.assertFalse((root / "audit/first.log").exists())
+            # Deliberately construct malformed fixtures separately from the sealed capture.
+            manifest = root / "fixture-session.json"
+            # Even a matching manifest cannot make inconsistent capture data valid.
+            for name, path, offset in [
+                ("bad-origin", second, 20),
+                ("bad-layout", post / initial.name, 12),
+                ("bad-crc", post / frame.name, -1),
+                ("bad-kind", post / batch.name, 8),
+                ("bad-counts", post / counts.name, 0),
+                ("bad-events", post / events.name, 0),
+            ]:
+                with self.subTest(name=name):
+                    original = path.read_bytes()
+                    damaged = bytearray(original)
+                    damaged[offset] ^= 1
+                    path.write_bytes(damaged)
+                    seal()
+                    replay(name, 2)
+                    self.assertFalse((root / name / "first.log").exists())
+                    path.write_bytes(original)
+            seal()
+            verified = replay("two", 0)
+            for key in ("comparison", "recorded_vs_first"):
+                self.assertEqual(verified[key], {"status": "equal", "publications": 2})
+            # Two fields in padded cell (3, 1) and one in (1, 2) of the 5x4 grid.
+            expected[29 + 16*8 + 4] ^= 1
+            expected[29 + 16*20 + 8*8 + 4] ^= 1
+            expected[29 + 24*20 + 12*11 + 8] ^= 1
+            second.write_bytes(expected)
+            self.assertEqual(replay("tampered", 1)["check"], "post_fetch_sha256")
+            self.assertFalse((root / "tampered/first.log").exists())
+            seal()
+            mismatch = replay("changed", 1)
+            self.assertEqual(mismatch["comparison"]["status"], "equal")
+            delta = mismatch["recorded_vs_first"]
+            self.assertEqual((delta["publication"], delta["step"]), (2, 1))
+            snap = delta["snapshot"]
+            self.assertEqual((snap["field"], snap["padded_x"], snap["padded_y"]),
+                             ("temperature", 3, 1))
+            grid = snap["grid"]
+            self.assertEqual((grid["cells"], grid["affected_cells"]), (20, 2))
+            self.assertEqual(grid["padded_bounds"], dict(min_x=1, min_y=1, max_x=3, max_y=2))
+            self.assertEqual({k: v for k, v in grid["changed_by_field"].items() if v},
+                             dict(temperature=1, disease_count=1, wall_temperature=1))
+
     def test_first_publication(self):
         source = Path(__file__).resolve().parent
         with tempfile.TemporaryDirectory() as tmp:
@@ -169,6 +397,36 @@ class ReferenceInitTests(unittest.TestCase):
             self.assertEqual(matched.returncode, 0, matched.stderr)
             self.assertEqual(json.loads(matched.stdout)["recorded_probe_vs_first"]["solid_events"],
                              {"status": "equal", "events_per_fetch": [2, 1]})
+            manifest = oracle / "session.json"
+            allocation = solid_pair / "allocation.onimsg"
+            files = (padded, allocation, root / "border/first/1.simsave", region_file,
+                     left / "1.simsave", counter_file, event_file)
+            expected = session_manifest(*files)
+            manifest.write_text(json.dumps(expected))
+            strict = (*opts, "--allocation", allocation, "4", "4", "--recorded-session", manifest)
+            audit = smoke(padded, root / "audit", *strict, "--verify-only")
+            self.assertEqual(audit.returncode, 0, audit.stderr)
+            self.assertEqual(json.loads(audit.stdout)["recording"]["frame_regions"], 2)
+            self.assertFalse((root / "audit/first.log").exists())
+            self.assertEqual(smoke(padded, root / "no-manifest", "--verify-only").returncode, 2)
+            checked = smoke(padded, root / "session", *strict)
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+            self.assertEqual(json.loads(checked.stdout)["verified_session"], expected)
+            for key, path in zip(("library_sha256", "batch_sha256", "initial_sha256", "frame_sha256",
+                                  "recorded_snapshot_sha256", "counts_sha256", "events_sha256"),
+                                 files, strict=True):
+                original = path.read_bytes()
+                path.write_bytes(original + b" ")
+                destination = root / key
+                rejected = smoke(padded, destination, *strict, "--driver", root / "absent")
+                path.write_bytes(original)
+                self.assertEqual(rejected.returncode, 1, rejected.stderr)
+                self.assertEqual(json.loads(rejected.stdout)["check"], key)
+                self.assertFalse((destination / "first.log").exists())
+            self.assertEqual(smoke(padded, root / "partial", *opts,
+                                   "--recorded-session", manifest).returncode, 2)
+            manifest.write_text(json.dumps(dict(expected, frame_sha256=True)))
+            self.assertEqual(smoke(padded, root / "invalid-session", *strict).returncode, 2)
             event_file.write_text(json.dumps([[b, a], [c]]))
             counter_file.write_text('{"submitted_frames":1,"num_frames_processed":[0,0]}')
             changed = smoke(padded, root / "changed-probe", *opts)

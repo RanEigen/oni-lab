@@ -121,11 +121,20 @@ class NativeTests(unittest.TestCase):
                 report = json.loads(result.stdout)
                 self.assertEqual((report["offset"], report["expected_byte"], report["actual_byte"]),
                                  (offset, block[offset], candidate[offset]))
-                if offset > 28:
+                grid = report["grid"]
+                if offset == 20:
+                    self.assertEqual(grid, {"status": "unaligned", "reason": "origin"})
+                elif offset == 28:
+                    self.assertEqual((grid["status"], grid["affected_cells"], grid["padded_bounds"]),
+                                     ("equal", 0, None))
+                else:
+                    self.assertEqual(grid["padded_bounds"], dict(min_x=2, min_y=1, max_x=2, max_y=1))
                     self.assertEqual((report["padded_x"], report["padded_y"], report["field"]),
                                      (2, 1, "wall_temperature"))
             smaller = b"SIMSAVE\0" + words(15, 2, 2, 0xffffffff, 7) + bytes(1 + 36*4)
-            self.assertEqual(json.loads(compare(smaller).stdout)["offset"], 12)
+            resized = json.loads(compare(smaller).stdout)
+            self.assertEqual(resized["offset"], 12)
+            self.assertEqual(resized["grid"], {"status": "unaligned", "reason": "dimensions"})
             self.assertEqual(compare(block[:-1]).returncode, 2)
 
     def test_snapshot_sequence_cli(self):

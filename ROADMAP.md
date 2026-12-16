@@ -344,3 +344,95 @@ Linux 下构建 `oni-reference-init`，运行 `oni-reference-init /path/to/refer
 ### M2：回放前核对录制时使用的模拟库
 
 从录制机的 preflight.json 中取出实际加载的 SimDLL 对应的 simulation_libraries 条目的 sha256，传给 reference_smoke.py 的可选参数 `--recorded-library-sha256 HASH`。驱动接收经过哈希检查的绝对路径。指纹不符时输出 expected 和 actual，返回 1，不创建实验目录；格式错误返回 2。匹配时继续逐次回放，在报告中保留双方指纹。合成测试使用两个独立编译的库验证匹配和错配；真实验收仍需在录制机确认库来源，并取得同一会话的输入与观测。
+
+### M2：回放前检查单房间会话的七项指纹
+
+在录制结束、文件停止写入时生成清单，随本次录制单独保存。以下变量依次指向录制时加载的库、分配消息、初态、帧消息、第 0 步索引指向的裸快照、frame-probe.json 和 solid-events.json。
+
+```python
+from pathlib import Path
+from reference_smoke import dump, session_manifest
+
+record = session_manifest(library, batch, initial, frame, snapshot, counts, events)
+with Path("session.json").open("x", encoding="utf-8") as stream:
+    print(dump(record), file=stream)
+```
+
+回放时在已有 --allocation、--probe、--recorded-index、--recorded-probe、--solid-events 参数上追加 `--recorded-session session.json`。运行前检查库与六份实验副本的 SHA-256。首个不符返回 1 并给出 check、expected、actual，不启动驱动。已复制的输入会留在输出目录。参数不全或清单无效返回 2。通过后报告包含 verified_session，仍须检查逐次对照结果。
+
+该检查能发现生成清单后混入的文件，包括只变更空白的 JSON。它无法证明录制时的来源或时序，也不防止同时替换清单和数据。勿从待验证的回放输入重新生成预期清单。
+
+### M2：在取数调用点保存单帧的两批观测
+
+`frame_probe.hpp` 提供与参考回放驱动共用的 C++23 录制器。在一次 NewGameFrame 后，为两次 PrepareGameData 返回值使用同一对象。
+
+```cpp
+oni::reference::FrameProbeRecorder probe(true);
+// 每次返回后立即调用一次，须在后端复用内存前完成
+probe.record(processed1, count1, records1);
+probe.record(processed2, count2, records2);
+probe.write(directory);
+```
+
+每批 records 必须指向 count 对连续的原生 int32 字段（cell_idx、solid），由调用方保证缓冲区可读且足够长。空批可传 0 和 nullptr。只录计数时构造参数用 false，每次仅传 processed。录制器不解析游戏对象，具体构建的布局仍须确认。
+
+写入已创建的本次实验目录，拒绝覆盖同名文件。写入异常可能留下不完整文件，须丢弃本次输出。仅在成功后用 frame-probe.json 和 solid-events.json 生成七项清单。合成测试覆盖源缓冲区复用、空批、缺失和多余取数、非法计数及重复写入。
+
+### M2：单房间串行采集与两次独立回放
+
+`room_recorder.hpp` 的 `oni::reference::RoomRecorder` 每次使用新目录。调用方负责初始化后端，在同一会话按下列顺序保存参数和结果。
+
+1. 用 allocation(stride, count, bytes) 保存一批 AllocateCells，用 load(bytes) 保存完整 v15 初态。输入均在后端可能修改前保存。
+2. Load 成功后调用 snapshot(begin, end)。此方法以初态原点自行调用 BeginSave 和 EndSave，采集启动前的第 0 步，不可嵌套在已有保存调用内。
+3. 用 start(payload) 核对四字节全零的 Start，用 frame(regions) 保存一次 NewGameFrame。每次 PrepareGameData 返回后立即调用 fetch(processed, count, records)，共两次。
+4. 后端成功关闭后调用 finish()。仅在全部成功后发布 index.json。发生异常或后端调用失败时放弃该目录，另起会话。用上述 session_manifest 为同一库及该目录的六份数据生成清单。
+
+合成示例见 tests/room_capture.cpp 和 test_reference_init.py 的 test_room_capture_and_replay。独立调用方与两次回放加载同一合成动态库，核对带非零原点的 3×2 房间、首份快照、取数计数与有序事件。测试未接入游戏，也未采集 Start 之后的格子快照。
+
+### M2：可选的第二次取数后快照（合成后端）
+
+仅当后端能保证此时可同步保存时使用。第二次 fetch 完成后、Shutdown 前调用一次 `room.post_fetch_snapshot(SIM_BeginSave, SIM_EndSave)`，关闭后照常 finish。索引中第 1 次发布为启动前快照，第 2 次发布为取数后快照。step=1 表示已提交一帧，不代表模拟线程已完成一个 tick。尚未确认原版在此处可安全保存。
+
+录制端调用 `session_manifest(library, batch, initial, frame, snapshot, counts, events, post_fetch=directory / "2.simsave")`，得到含第八项指纹的 oni-room-v2。原有完整回放命令另加 `--post-fetch-snapshot`。默认仍用 v1，不会自动增加保存调用。新模式在驱动启动前核对两次发布的顺序和指纹，再分别比较录制与第一次回放、两次独立回放。合成夹具只在第二次取数后改变格子数据，用于验证差异定位。
+
+### M2：首个分歧发布的格子统计
+
+`oni-save snapshot-diff` 在裸快照不同时保留首个差异字节，并在同一份结果中增加 grid。通过 reference_smoke.py 查看 recorded_vs_first.snapshot.grid（录制与首次回放）或 comparison.snapshot.grid（两次回放）。仅统计各自首个不同的发布，不跨发布累加。
+
+尺寸及原点一致时，按位比较九个字段。affected_cells 对格子去重，changed_by_field 逐字段计数。padded_bounds 给出包含所有变化格子的最小矩形，坐标从含边框网格的 (0,0) 开始，最大值也在范围内。仅头部标志变化时，整块仍判为不同，但格子变化为零，矩形为 null。尺寸或原点不同则 grid.status 为 unaligned，不给出格子统计。
+
+合成验收在第二次发布改动两个格子的三个字段，检查首个温度差异、去重计数和范围。尚无原版观测。
+
+### M2：不加载模拟库的录制检查
+
+在完整的单房间命令中加 `--verify-only`。例如在实验目录的上一级检查内宽 3、内高 2 的 v1 录制：
+
+```sh
+python3 reference_smoke.py "$LIBRARY" new-check \
+  --allocation capture/allocation.onimsg 3 2 \
+  --probe capture/initial.simsave capture/frame.onimsg --solid-events \
+  --recorded-index capture/index.json --recorded-probe capture \
+  --recorded-session capture/session.json --verify-only
+```
+
+双快照 v2 仍须加 `--post-fetch-snapshot`。检查会把输入副本写入新目录，仅读取库文件计算指纹，不启动驱动或 oni-save。请将副本与报告留在本机。成功返回 0 和 `status=verified, replayed=false`，指纹不符返回 1，格式错误返回 2。
+
+使用会话清单的正常回放也会先检查分配和帧消息的编号、引用数、记录长度、CRC 和文件结尾，核对初态与各次快照的 v15 格式、带边框尺寸、长度及原点，并解析两次取数和事件。多条分配的最终尺寸仍由调用方提供。检查不证明游戏来源、ABI 或运行时同步安全，也未验证原版回放一致性。
+
+### M2：录制结束后一次生成 session.json
+
+RoomRecorder 成功 finish、后端已关闭且目录停止写入后，在录制端执行下列命令。示例房间内宽 3、内高 2，LIBRARY 指向本次实际使用的库。录制、清单和检查副本均留在本机。
+
+```sh
+python3 seal_room.py "$LIBRARY" recordings/room 3 2
+```
+
+命令只读取库文件计算指纹。它从 index.json 识别单快照 v1 或双快照 v2，要求标准文件名和完整的快照集合，按上节的规则检查消息、格子与两次观测。成功输出 sealed 和汇总计数。通过同目录临时文件与硬链接发布 session.json，文件系统需支持硬链接。校验失败或已有清单时返回 2，不覆盖原文件。
+
+清单只记录生成时的文件指纹。请在录制端生成一次，后续用原清单执行 `--verify-only` 或回放。不要在待检查的副本上重新生成清单。真实库来源、调用时序及 ABI 仍需独立确认。
+
+### M2：分别检查录制与两次回放
+
+两次回放的输出格式和尺寸检查通过后，reference_smoke.py 分别比较三对结果。原有 comparison、frame_probe 和 solid_events 比较首次与重复回放。提供录制基准时，recorded_vs_first 和 recorded_vs_repeat 分别给出两次回放相对录制快照的结果，recorded_probe_vs_first 和 recorded_probe_vs_repeat 对照取数计数及所选事件。
+
+快照不同也会继续核对取数及事件。每项独立报告首个差异，任一项不同则整体为 different，退出码为 1。使用双快照时，合成测试分别让首次或重复回放在第 2 次发布偏离，同时改变第 2 次取数的计数和第 1 批事件。另测仅格子不同的情形，验证计数与事件一致时仍保留格子分歧。
