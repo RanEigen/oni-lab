@@ -58,7 +58,19 @@ class ReferenceInitTests(unittest.TestCase):
             self.assertEqual([len(b) for b in solid_batches(capture)], [2, 1])
             manifest = capture / "session.json"
             record = session_manifest(lib, batch, initial, frame, snapshot, counts, events)
-            manifest.write_text(json.dumps(record))
+            def finalize(directory, code=0, width=3):
+                result = subprocess.run([sys.executable, source / "seal_room.py", lib, directory,
+                                         str(width), "2"], capture_output=True)
+                self.assertEqual(result.returncode, code, (result.stdout, result.stderr))
+                return json.loads(result.stderr if code else result.stdout)
+
+            self.assertEqual(finalize(capture)["format"], "oni-room-v1")
+            self.assertEqual(json.loads(manifest.read_text()), record)
+            original_manifest = manifest.read_bytes()
+            finalize(capture, 2)
+            self.assertEqual(manifest.read_bytes(), original_manifest)
+            finalize(root / "short", 2)
+            self.assertFalse((root / "short/session.json").exists())
             result = subprocess.run([
                 sys.executable, source / "reference_smoke.py", lib, root / "replay",
                 "--driver", driver, "--save-tool", os.environ["ONI_SAVE"],
@@ -96,13 +108,29 @@ class ReferenceInitTests(unittest.TestCase):
                 manifest.write_text(json.dumps(session_manifest(lib, *paths, post_fetch=second)))
 
             replay("wrong-version", 2)
-            seal()
+            manifest = post / "session.json"
+            index = post / "index.json"
+            entries = json.loads(index.read_text())
+            for bad in (entries[:1], [entries[0], dict(entries[1], snapshot="../2.simsave")]):
+                index.write_text(json.dumps(bad))
+                finalize(post, 2)
+                self.assertFalse(manifest.exists())
+            index.write_text(json.dumps(entries))
+            finalize(post, 2, width=4)
+            self.assertFalse(manifest.exists())
+            second.write_bytes(expected[:-1])
+            finalize(post, 2)
+            self.assertFalse(manifest.exists())
+            second.write_bytes(expected)
+            self.assertEqual(finalize(post)["format"], "oni-room-v2")
             audit = replay("audit", 0, "--verify-only", "--driver", root / "missing",
                            "--save-tool", root / "missing")
             self.assertEqual((audit["status"], audit["replayed"]), ("verified", False))
             self.assertEqual(audit["recording"], dict(allocation_records=1, frame_regions=1,
                                                      publications=2, events_per_fetch=[2, 1]))
             self.assertFalse((root / "audit/first.log").exists())
+            # Deliberately construct malformed fixtures separately from the sealed capture.
+            manifest = root / "fixture-session.json"
             # Even a matching manifest cannot make inconsistent capture data valid.
             for name, path, offset in [
                 ("bad-origin", second, 20),
