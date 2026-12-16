@@ -440,3 +440,20 @@ python3 seal_room.py "$LIBRARY" recordings/room 3 2
 ### M2：核对分配批次末条记录与房间内尺寸
 
 在当前参考布局下，seal_room.py 和 reference_smoke.py 的 --recorded-session（含 --verify-only）会从通过 CRC 校验的 AllocateCells 批次末条记录读取两个小端 i32，逐轴核对内宽和内高。前面的分配允许使用不同尺寸。末条尺寸不符时返回 2，封存时不生成清单，回放时不启动驱动。合成测试覆盖宽高互换、宽度高字节变化及末条记录跨读取边界的情况。原版布局仍需实测。
+
+### M2：从一个封存目录核验和回放
+
+录制结束并用 seal_room.py 封存后，保持目录内容不变。以下示例的房间内尺寸为 3×2，两个输出目录都应为新目录。先核验文件和库指纹，无需加载后端或运行原生工具。
+
+```sh
+python3 reference_smoke.py "$library" audit --room "$capture" 3 2 --verify-only
+```
+
+核验支持单快照 v1 和双快照 v2。确认后端符合参考 ABI 后，单快照回放可用以下命令。
+
+```sh
+python3 reference_smoke.py "$library" replay --room "$capture" 3 2 \
+  --driver ./build/oni-reference-init --save-tool ./build/oni-save
+```
+
+双快照回放须在确认第二次取数后能安全读取快照时显式追加 `--post-fetch-snapshot`。目录入口始终核对计数及两批 SolidInfo，拒绝与单独的录制路径混用。它与封存共用文件名、普通文件及发布序列检查，另要求 session.json 是普通文件且非符号链接。仍可传入 `--recorded-library-sha256` 额外核对库指纹。退出码 0 表示所选操作通过，1 表示指纹或回放结果不同，2 表示参数、格式或执行错误。

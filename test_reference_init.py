@@ -178,7 +178,27 @@ class ReferenceInitTests(unittest.TestCase):
 
             self.assertEqual(finalize(capture)["format"], "oni-room-v1")
             self.assertEqual(json.loads(manifest.read_text()), record)
+            def room_cli(directory, name, code, *options):
+                result = subprocess.run([
+                    sys.executable, source / "reference_smoke.py", lib, root / name,
+                    "--driver", driver, "--save-tool", os.environ["ONI_SAVE"],
+                    "--room", directory, "3", "2", *options], capture_output=True)
+                self.assertEqual(result.returncode, code, (result.stdout, result.stderr))
+                if code == 2:
+                    self.assertFalse((root / name).exists())
+                return json.loads(result.stderr if code == 2 else result.stdout)
+
             original_manifest = manifest.read_bytes()
+            room_cli(capture, "mixed", 2, "--recorded-probe", capture)
+            room_cli(capture, "wrong-profile", 2, "--post-fetch-snapshot")
+            room_cli(capture, "wrong-lib", 2, "--recorded-library-sha256", "0" * 64)
+            saved_frame = root / "saved-frame"
+            frame.rename(saved_frame)
+            frame.symlink_to(saved_frame)
+            room_cli(capture, "linked", 2, "--verify-only")
+            frame.unlink()
+            saved_frame.rename(frame)
+            self.assertEqual(room_cli(capture, "short-v1", 0)["verified_session"], record)
             finalize(capture, 2)
             self.assertEqual(manifest.read_bytes(), original_manifest)
             finalize(root / "short", 2)
@@ -235,6 +255,14 @@ class ReferenceInitTests(unittest.TestCase):
             self.assertFalse(manifest.exists())
             second.write_bytes(expected)
             self.assertEqual(finalize(post)["format"], "oni-room-v2")
+            blocked = room_cli(post, "no-opt-in", 2)
+            self.assertIn("--post-fetch-snapshot", blocked["detail"])
+            checked = room_cli(post, "short-audit", 0, "--verify-only", "--driver", root / "missing")
+            self.assertFalse(checked["replayed"])
+            self.assertEqual(checked["recording"]["publications"], 2)
+            short = room_cli(post, "short-v2", 0, "--post-fetch-snapshot")
+            self.assertEqual(short["recorded_vs_repeat"], {"status": "equal", "publications": 2})
+            self.assertEqual(short["recorded_probe_vs_first"]["solid_events"]["status"], "equal")
             audit = replay("audit", 0, "--verify-only", "--driver", root / "missing",
                            "--save-tool", root / "missing")
             self.assertEqual((audit["status"], audit["replayed"]), ("verified", False))
@@ -270,6 +298,8 @@ class ReferenceInitTests(unittest.TestCase):
             expected[29 + 16*20 + 8*8 + 4] ^= 1
             expected[29 + 24*20 + 12*11 + 8] ^= 1
             second.write_bytes(expected)
+            self.assertEqual(room_cli(post, "short-tampered", 1, "--verify-only")["check"],
+                             "post_fetch_sha256")
             self.assertEqual(replay("tampered", 1)["check"], "post_fetch_sha256")
             self.assertFalse((root / "tampered/first.log").exists())
             seal()

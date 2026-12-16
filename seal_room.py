@@ -5,8 +5,8 @@ from pathlib import Path
 import sys
 from tempfile import NamedTemporaryFile
 
-from oni_lab import dump, require, snapshot_index
-from reference_smoke import check_room, session_manifest
+from oni_lab import dump, require
+from reference_smoke import ROOM_INPUTS, check_room, room_entries, session_manifest
 
 
 def seal_room(library, directory, width, height):
@@ -14,20 +14,9 @@ def seal_room(library, directory, width, height):
     target = directory / "session.json"
     require(not target.exists(), "session.json already exists")
 
-    def member(name):
-        path = directory / name
-        require(not path.is_symlink() and path.is_file(), f"expected regular capture file: {name}")
-        return path
-
-    entries = snapshot_index(member("index.json"))
-    require([row["step"] for row in entries] in ([0], [0, 1]), "unexpected publication steps")
-    names = [f"{i}.simsave" for i in range(1, len(entries) + 1)]
-    require([row["snapshot"] for row in entries] == names, "unexpected RoomRecorder snapshot name")
-    require({p.name for p in directory.glob("*.simsave")} == {"initial.simsave", *names},
-            "snapshot files disagree with index")
-    snapshots = [member(name) for name in names]
-    batch, initial, frame, counts, events = map(member, (
-        "allocation.onimsg", "initial.simsave", "frame.onimsg", "frame-probe.json", "solid-events.json"))
+    entries = room_entries(directory)
+    snapshots = [directory / row["snapshot"] for row in entries]
+    batch, initial, frame, counts, events = (directory / name for name in ROOM_INPUTS)
     expected = dict(width=width + 2, height=height + 2, bytes=29 + 36 * (width + 2) * (height + 2))
     summary = check_room(batch, initial, frame, directory, entries, expected)
     manifest = session_manifest(library, batch, initial, frame, snapshots[0], counts, events,

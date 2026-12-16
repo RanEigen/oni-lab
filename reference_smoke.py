@@ -119,6 +119,27 @@ def grid_header(path):
     return dict(width=width, height=height, bytes=path.stat().st_size), (x, y)
 
 
+ROOM_INPUTS = ("allocation.onimsg", "initial.simsave", "frame.onimsg", "frame-probe.json", "solid-events.json")
+
+
+def room_entries(directory):
+    """Validate a quiescent RoomRecorder directory before sealing or staging it."""
+    def member(name):
+        path = directory / name
+        require(not path.is_symlink() and path.is_file(), f"expected regular capture file: {name}")
+        return path
+
+    entries = snapshot_index(member("index.json"))
+    require([row["step"] for row in entries] in ([0], [0, 1]), "unexpected publication steps")
+    names = [f"{i}.simsave" for i in range(1, len(entries) + 1)]
+    require([row["snapshot"] for row in entries] == names, "unexpected RoomRecorder snapshot name")
+    require({p.name for p in directory.glob("*.simsave")} == {"initial.simsave", *names},
+            "snapshot files disagree with index")
+    for name in (*names, *ROOM_INPUTS):
+        member(name)
+    return entries
+
+
 def check_room(batch, initial, frame, baseline, staged, expected):
     allocations, last = message_records(batch, 1092408308, 10)
     width, height = struct.unpack_from("<ii", last)
@@ -141,7 +162,24 @@ def check_room(batch, initial, frame, baseline, staged, expected):
 
 def run(library, output, driver, save_tool, probe_inputs=None, solid_events=False, allocation=None,
         recorded_index=None, recorded_probe=None, recorded_library_sha256=None, recorded_session=None,
-        post_fetch=False, verify_only=False):
+        post_fetch=False, verify_only=False, room=None):
+    if room is not None:
+        require(not any((allocation, probe_inputs, recorded_index, recorded_probe, recorded_session)),
+                "--room cannot be combined with separate recording paths")
+        directory, width_arg, height_arg = room
+        directory = Path(directory)
+        recorded_session = directory / "session.json"
+        require(recorded_session.is_file() and not recorded_session.is_symlink(),
+                "expected regular capture file: session.json")
+        room_index = room_entries(directory)
+        if len(room_index) == 2 and not post_fetch:
+            require(verify_only, "replaying a two-snapshot room requires --post-fetch-snapshot")
+            post_fetch = True
+        allocation = (directory / "allocation.onimsg", width_arg, height_arg)
+        probe_inputs = (directory / "initial.simsave", directory / "frame.onimsg")
+        recorded_index = directory / "index.json"
+        recorded_probe = directory
+        solid_events = True
     source = Path(__file__).resolve().parent / "examples/allocate-4x4.onimsg"
     width, height = 4, 4
     case = "allocate-4x4"
@@ -196,7 +234,7 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
             shutil.copyfile(recorded_probe / name, baseline / name)
         report["recorded_probe_sha256"] = {name: digest(baseline / name) for name in names}
     if recorded_index is not None:
-        entries = snapshot_index(recorded_index)
+        entries = room_index if room is not None else snapshot_index(recorded_index)
         require([row["step"] for row in entries] == steps, "unexpected recorded publication steps")
         staged = []
         for row, field in zip(entries, ("recorded_snapshot_sha256", POST_FIELD)):
@@ -274,6 +312,8 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--driver", default="oni-reference-init")
     parser.add_argument("--save-tool", default="oni-save")
+    parser.add_argument("--room", nargs=3, metavar=("DIRECTORY", "WIDTH", "HEIGHT"),
+                        help="use one sealed RoomRecorder directory and its expected interior dimensions")
     parser.add_argument("--allocation", nargs=3, metavar=("BATCH.onimsg", "WIDTH", "HEIGHT"),
                         help="replay this batch and check the expected unpadded room dimensions")
     parser.add_argument("--probe", nargs=2, type=Path, metavar=("INITIAL.simsave", "FRAME.onimsg"),
@@ -295,7 +335,7 @@ def main():
     args = parser.parse_args()
     report = run(args.library, args.output, args.driver, args.save_tool, args.probe, args.solid_events,
                  args.allocation, args.recorded_index, args.recorded_probe, args.recorded_library_sha256,
-                 args.recorded_session, args.post_fetch_snapshot, args.verify_only)
+                 args.recorded_session, args.post_fetch_snapshot, args.verify_only, room=args.room)
     print(dump(report))
     return int(report["status"] == "different")
 
