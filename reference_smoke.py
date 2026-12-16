@@ -225,7 +225,6 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
         report["verified_session"] = manifest
         if verify_only:
             return dict(report, status="verified", replayed=False)
-    indexes = []
     for name in ("first", "repeat"):
         directory = output / name
         with (output / f"{name}.log").open("w") as log:
@@ -239,29 +238,28 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
             if layout != expected:
                 return dict(report, status="different", run=name, publication=row["publication"],
                             expected=expected, actual=layout)
-        indexes.append(index)
-    comparison = diff_snapshots(*indexes, save_tool)
-    report.update(status=comparison["status"], layout=layout, comparison=comparison)
-    if probe_inputs and comparison["status"] == "equal":
-        report["frame_probe"] = compare_probes(output / "first", output / "repeat")
-        report["status"] = report["frame_probe"]["status"]
-        if solid_events:
-            report["solid_events"] = compare_solid_events(output / "first", output / "repeat")
-            if report["solid_events"]["status"] == "different":
+    report.update(layout=layout, status="equal")
+
+    # Keep the original top-level fields for first vs repeat. A grid mismatch
+    # must not hide independent counter or event differences in any pair.
+    first, repeat = output / "first", output / "repeat"
+    for name, left, right in ((None, first, repeat), ("first", baseline, first),
+                              ("repeat", baseline, repeat)):
+        if name is None or recorded_index is not None:
+            grid = diff_snapshots(left / "index.json", right / "index.json", save_tool)
+            report["comparison" if name is None else f"recorded_vs_{name}"] = grid
+            if grid["status"] == "different":
                 report["status"] = "different"
-    if recorded_index is not None:
-        recorded = diff_snapshots(baseline_index, indexes[0], save_tool)
-        report["recorded_vs_first"] = recorded
-        if recorded["status"] == "different":
-            report["status"] = "different"
-    if recorded_probe is not None:
-        first = output / "first"
-        checks = {"frame_probe": compare_probes(baseline, first)}
-        if solid_events:
-            checks["solid_events"] = compare_solid_events(baseline, first)
-        report["recorded_probe_vs_first"] = checks
-        if any(check["status"] == "different" for check in checks.values()):
-            report["status"] = "different"
+        if (name is None and probe_inputs) or (name is not None and recorded_probe is not None):
+            observations = {"frame_probe": compare_probes(left, right)}
+            if solid_events:
+                observations["solid_events"] = compare_solid_events(left, right)
+            if name is None:
+                report.update(observations)
+            else:
+                report[f"recorded_probe_vs_{name}"] = observations
+            if any(check["status"] == "different" for check in observations.values()):
+                report["status"] = "different"
     return report
 
 
@@ -278,9 +276,9 @@ def main():
     parser.add_argument("--solid-events", action="store_true",
                         help="compare ordered SolidInfo events for both probe fetches")
     parser.add_argument("--recorded-index", type=Path,
-                        help="compare the first replay with the recorded snapshot sequence")
+                        help="compare each replay with the recorded snapshot sequence")
     parser.add_argument("--recorded-probe", type=Path, metavar="DIRECTORY",
-                        help="compare the first replay with recorded frame counts and selected events")
+                        help="compare each replay with recorded frame counts and selected events")
     parser.add_argument("--recorded-library-sha256", metavar="HASH",
                         help="require the fingerprint of the simulation library used for recording")
     parser.add_argument("--post-fetch-snapshot", action="store_true",

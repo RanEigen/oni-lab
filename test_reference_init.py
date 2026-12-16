@@ -8,10 +8,11 @@ import tempfile
 import unittest
 import zlib
 from pathlib import Path
+from unittest.mock import patch
 
 from oni_lab import diff_snapshots
 from reference_smoke import (compare_probes, compare_solid_events, probe_counts,
-                             session_manifest, solid_batches)
+                             run, session_manifest, solid_batches)
 
 
 class FrameProbeTests(unittest.TestCase):
@@ -30,6 +31,74 @@ class FrameProbeTests(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv("ONI_SAVE"), "requires built oni-save")
 class ReferenceInitTests(unittest.TestCase):
+    def test_divergent_replays_keep_independent_observations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            library = root / "fixture"
+            library.write_bytes(b"synthetic")
+            recorded = root / "recorded"
+
+            def publish(directory, changed, events):
+                directory.mkdir()
+                block = struct.pack("<8sIIIiiB", b"SIMSAVE", 15, 4, 4, 0, 0, 0) + bytes(16 * 36)
+                for number in (1, 2):
+                    data = bytearray(block)
+                    if number == 2 and changed:
+                        data[33] = 1
+                    (directory / f"{number}.simsave").write_bytes(data)
+                index = [dict(publication=n, step=n-1, snapshot=f"{n}.simsave") for n in (1, 2)]
+                (directory / "index.json").write_text(json.dumps(index))
+                counts = dict(submitted_frames=1, num_frames_processed=[0, 2 if events else 1])
+                (directory / "frame-probe.json").write_text(json.dumps(counts))
+                (directory / "solid-events.json").write_text(json.dumps(
+                    [[dict(cell_idx=5, solid=int(events))], []]))
+
+            publish(recorded, False, False)
+            def message(name, kind, payload):
+                body = struct.pack("<III", kind, 0, len(payload)) + payload
+                path = root / name
+                path.write_bytes(b"ONIMSG01" + body + struct.pack("<I", zlib.crc32(body)))
+                return path
+
+            batch = message("batch", 1092408308, struct.pack("<iiBB", 2, 2, 0, 0))
+            frame = message("frame", 3519640899, bytes(28))
+            initial = recorded / "1.simsave"
+            manifest = session_manifest(library, batch, initial, frame, initial,
+                                        recorded / "frame-probe.json", recorded / "solid-events.json",
+                                        post_fetch=recorded / "2.simsave")
+            (recorded / "session.json").write_text(json.dumps(manifest))
+            real_run = subprocess.run
+            for divergent, events in (("first", True), ("repeat", True), ("first", False)):
+                with self.subTest(divergent=divergent, events=events):
+                    output = root / f"{divergent}-{events}"
+
+                    def driver(args, **kwargs):
+                        if args[0] != "synthetic-driver":
+                            return real_run(args, **kwargs)
+                        changed = args[3].name == divergent
+                        publish(args[3], changed, changed and events)
+                        return subprocess.CompletedProcess(args, 0)
+
+                    with patch("reference_smoke.subprocess.run", side_effect=driver):
+                        result = run(library, output, "synthetic-driver", os.environ["ONI_SAVE"],
+                                     probe_inputs=(initial, frame), solid_events=True,
+                                     allocation=(batch, 2, 2), recorded_index=recorded / "index.json",
+                                     recorded_probe=recorded, recorded_session=recorded / "session.json",
+                                     post_fetch=True)
+                    self.assertEqual(result["status"], "different")
+                    self.assertEqual(result["comparison"]["publication"], 2)
+                    for name in ("first", "repeat"):
+                        grid = result[f"recorded_vs_{name}"]
+                        self.assertEqual(grid["status"], "different" if name == divergent else "equal")
+                        probes = result[f"recorded_probe_vs_{name}"]
+                        status = "different" if name == divergent and events else "equal"
+                        for key in ("frame_probe", "solid_events"):
+                            self.assertEqual(probes[key]["status"], status)
+                            self.assertEqual(result[key]["status"], "different" if events else "equal")
+                    if events:
+                        self.assertEqual(result["frame_probe"]["fetch"], 2)
+                        self.assertEqual(result["solid_events"]["fetch"], 1)
+
     def test_room_capture_and_replay(self):
         source = Path(__file__).resolve().parent
         with tempfile.TemporaryDirectory() as tmp:

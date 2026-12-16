@@ -430,3 +430,9 @@ python3 seal_room.py "$LIBRARY" recordings/room 3 2
 命令只读取库文件计算指纹。它从 index.json 识别单快照 v1 或双快照 v2，要求标准文件名和完整的快照集合，按上节的规则检查消息、格子与两次观测。成功输出 sealed 和汇总计数。通过同目录临时文件与硬链接发布 session.json，文件系统需支持硬链接。校验失败或已有清单时返回 2，不覆盖原文件。
 
 清单只记录生成时的文件指纹。请在录制端生成一次，后续用原清单执行 `--verify-only` 或回放。不要在待检查的副本上重新生成清单。真实库来源、调用时序及 ABI 仍需独立确认。
+
+### M2：分别检查录制与两次回放
+
+两次回放的输出格式和尺寸检查通过后，reference_smoke.py 分别比较三对结果。原有 comparison、frame_probe 和 solid_events 比较首次与重复回放。提供录制基准时，recorded_vs_first 和 recorded_vs_repeat 分别给出两次回放相对录制快照的结果，recorded_probe_vs_first 和 recorded_probe_vs_repeat 对照取数计数及所选事件。
+
+快照不同也会继续核对取数及事件。每项独立报告首个差异，任一项不同则整体为 different，退出码为 1。使用双快照时，合成测试分别让首次或重复回放在第 2 次发布偏离，同时改变第 2 次取数的计数和第 1 批事件。另测仅格子不同的情形，验证计数与事件一致时仍保留格子分歧。
