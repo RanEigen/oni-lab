@@ -155,7 +155,8 @@ class ReferenceInitTests(unittest.TestCase):
             subprocess.run([cxx, "-std=c++23", source / "tests/room_capture.cpp", lib, "-lz",
                             "-o", caller], check=True)
             for mode in ("truncated", "skip-snapshot", "bad-start", "short", "extra", "duplicate",
-                         "null-update", "short-update"):
+                         "null-update", "short-update", "wrong-batch", "bad-fetch", "ignored-error",
+                         "reject-start", "early-fetch"):
                 target = root / mode
                 result = subprocess.run([caller, target, mode], capture_output=True)
                 self.assertEqual(result.returncode, 1, (mode, result.stderr))
@@ -166,6 +167,10 @@ class ReferenceInitTests(unittest.TestCase):
             batch, initial, frame, snapshot, counts, events = (
                 capture / name for name in ("allocation.onimsg", "initial.simsave", "frame.onimsg",
                                             "1.simsave", "frame-probe.json", "solid-events.json"))
+            mutated = root / "mutated"
+            subprocess.run([caller, mutated, "mutate"], check=True, capture_output=True)
+            for path in (batch, initial, frame, snapshot, counts, events):
+                self.assertEqual((mutated / path.name).read_bytes(), path.read_bytes(), path.name)
             self.assertEqual(snapshot.read_bytes(), initial.read_bytes())
             self.assertEqual(probe_counts(capture), [0, 1])
             self.assertEqual([len(b) for b in solid_batches(capture)], [2, 1])

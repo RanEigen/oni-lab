@@ -88,6 +88,18 @@ public:
         fetch_step([&] { probe_.record_update(update, readable); });
     }
 
+    // Check ordering before invoking the backend, then copy its borrowed result.
+    template<class Prepare>
+    void* prepare_update(Prepare prepare, std::size_t readable) {
+        void* result = nullptr;
+        fetch_step([&] {
+            capture::check(readable >= probe_.required_prefix(), "short PrepareGameData prefix");
+            result = prepare();
+            probe_.record_update(result, readable);
+        });
+        return result;
+    }
+
     // Step 1 counts submitted frames, not confirmed simulation ticks.
     void post_fetch_snapshot(BeginSave begin, EndSave end) {
         step(Stage::finish, Stage::after_fetch, [&] { snapshots_.publish(1, begin, end, x_, y_); });

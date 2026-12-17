@@ -463,3 +463,9 @@ python3 reference_smoke.py "$library" replay --room "$capture" 3 2 \
 在已核对的 x86_64 参考布局下，可在每次 PrepareGameData 返回后立即调用 `room.fetch_update(update, readable)`。readable 是调用方保证可读的字节数。录制与回放共用 FrameProbeRecorder::record_update，按 Pack=4 从偏移 0、100、104 读取帧计数、事件数和指针，在返回前复制事件。仅计数模式只读取前 4 字节。原有传入已拆分字段的 fetch 仍可用。
 
 合成测试覆盖非对齐描述符、两次取数复用缓冲区、空返回、缺失事件数组及不足 112 字节的事件描述符。原生接口未返回长度，回放驱动使用参考布局假定的最小长度。长度检查无法确认任意地址可读，实际调用前仍需核实目标 ABI 和事件数组的生命周期。
+
+### M2：在同一个调用点录制并提交消息
+
+`room_calls.hpp` 提供同步的 `oni::reference::RoomCalls`。在独占参考后端的调用方中传入新目录、SIM_HandleMessages 和 SIM_HandleMessage 两个函数指针。用 `messages(id, stride, count, bytes)` 提交分配批次，用 `message(id, bytes)` 提交 Load、Start、NewGameFrame 和两次空载荷 PrepareGameData。每次调用已包含后端提交，不要重复发送。输入在提交前录制，取数结果在返回给调用方之前复制。示例见 tests/room_capture.cpp。
+
+调用方负责初始化、Load 后的 snapshot、可选的安全取数后快照、关闭后端和最后的 finish。仅支持该单帧参考序列。未知消息、顺序错误或后端拒绝分配、Load、Start 或取数会使本次录制失效，不能继续封存。NewGameFrame 允许空返回。取数默认假定描述符至少有 112 个可读字节，需提前确认 ABI 及指针寿命。合成用例覆盖后端在返回前覆写输入、提前取数和忽略调用异常。此接口由调用方主动接入，未挂接游戏进程。
