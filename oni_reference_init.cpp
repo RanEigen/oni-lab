@@ -1,5 +1,5 @@
 // Replay one recorded AllocateCells batch using the supplied Rust ABI profile.
-#include "allocate_batch.hpp"
+#include "room_calls.hpp"
 #include "game_frame.hpp"
 #include "frame_probe.hpp"
 #include "simsave.hpp"
@@ -51,20 +51,28 @@ void probe_frame(HandleMessage handle, oni::capture::Bytes& regions,
         recorder.record_update(handle(prepare, 0, nullptr), recorder.required_prefix());
 }
 
+struct Session {
+    void (*shutdown)();
+    ~Session() { shutdown(); }
+};
+
 int main(int argc, char** argv) try {
     using namespace oni::reference;
     const auto mode = argc >= 8 ? std::string_view(argv[7]) : std::string_view{};
+    const bool capture_room = mode == "--capture-room" &&
+        (argc == 9 || (argc == 10 && std::string_view(argv[9]) == "--post-fetch-snapshot"));
     const bool post_fetch = argc == 9 && mode == "--probe-solid-snapshot";
     const bool solid = post_fetch || mode == "--probe-solid-events";
-    const bool probe = (argc == 8 || argc == 9) && (mode == "--probe-frame" || solid);
+    const bool probe = capture_room ||
+        ((argc == 8 || argc == 9) && (mode == "--probe-frame" || solid));
     const bool start = (argc == 7 || probe) && std::string_view(argv[6]) == "--start";
     const bool load = (argc == 6 || start) && std::string_view(argv[4]) == "--load";
     if (argc != 4 && !load)
-        throw std::runtime_error("usage: oni-reference-init LIBRARY BATCH NEW_DIRECTORY [--load INITIAL.simsave [--start [--probe-frame|--probe-solid-events [FRAME.onimsg]|--probe-solid-snapshot FRAME.onimsg]]]");
+        throw std::runtime_error("usage: oni-reference-init LIBRARY BATCH NEW_DIRECTORY [--load INITIAL.simsave [--start [--probe-frame|--probe-solid-events [FRAME.onimsg]|--probe-solid-snapshot FRAME.onimsg|--capture-room FRAME.onimsg [--post-fetch-snapshot]]]]");
     std::optional<oni::simsave::Save> initial;
     if (load) initial = oni::simsave::read_initial_grid(argv[5]);
     oni::capture::Bytes regions;
-    if (probe) regions = frame_regions(argc == 9 ? argv[8] : nullptr);
+    if (probe) regions = frame_regions(argc >= 9 ? argv[8] : nullptr);
     std::ifstream input(argv[2], std::ios::binary);
     if (!input) throw std::runtime_error("cannot open allocation batch");
     auto path = std::filesystem::absolute(argv[1]);
@@ -80,14 +88,36 @@ int main(int argc, char** argv) try {
     replay_allocate_batch(input, [&](int id, int stride, int count, signed char* bytes) {
         if (input.peek() != std::char_traits<char>::eof() || input.bad())
             throw std::runtime_error("expected exactly one allocation batch");
+        if (capture_room) {
+            RoomCalls::Payload batch(reinterpret_cast<std::uint8_t*>(bytes),
+                                     static_cast<std::size_t>(count) * stride);
+            const auto last = batch.last(allocate_stride);
+            if (initial->width <= 2 || initial->height <= 2 ||
+                oni::simsave::little(last, 0) != initial->width - 2 ||
+                oni::simsave::little(last, 4) != initial->height - 2)
+                throw std::runtime_error("final AllocateCells dimensions disagree with initial grid");
+
+            RoomCalls room(argv[3], handle, handle_message);
+            std::array<std::uint8_t, 4> payload{};
+            {
+                initialize(nullptr);
+                Session session{shutdown};
+                room.messages(id, stride, count, batch);
+                room.message(std::bit_cast<int>(3622429126u), initial->body);
+                room.snapshot(begin, end);
+                room.message(std::bit_cast<int>(3363520610u), payload);
+                room.message(std::bit_cast<int>(new_frame_id), regions);
+                for (int i = 0; i < 2; ++i) room.message(1078620451, {});
+                if (argc == 10) room.post_fetch_snapshot(begin, end);
+            }
+            room.finish();
+            return;
+        }
         FrameProbeRecorder observations(solid);
         SnapshotRecorder recorder(argv[3]);
         {
             initialize(nullptr);
-            struct Session {
-                void (*shutdown)();
-                ~Session() { shutdown(); }
-            } session{shutdown};
+            Session session{shutdown};
             if (!handle(id, stride, count, bytes))
                 throw std::runtime_error("reference allocation returned null");
             int origin_x = 0, origin_y = 0;

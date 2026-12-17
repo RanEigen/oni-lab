@@ -194,6 +194,39 @@ class ReferenceInitTests(unittest.TestCase):
                     self.assertFalse((root / name).exists())
                 return json.loads(result.stderr if code == 2 else result.stdout)
 
+            def capture_cli(directory, *options, allocation=batch, code=0):
+                result = subprocess.run([driver, lib, allocation, directory, "--load", initial,
+                                         "--start", "--capture-room", frame, *options], capture_output=True)
+                self.assertEqual(result.returncode, code, (result.stdout, result.stderr))
+                return result
+
+            for version, options in ((1, []), (2, ["--post-fetch-snapshot"])):
+                directory = root / f"native-{version}"
+                result = capture_cli(directory, *options)
+                self.assertIn(b"joined", result.stdout)
+                for path in (batch, initial, frame, snapshot, counts, events):
+                    self.assertEqual((directory / path.name).read_bytes(), path.read_bytes())
+                self.assertFalse((directory / "session.json").exists())
+                self.assertEqual(finalize(directory)["format"], f"oni-room-v{version}")
+                report = room_cli(directory, f"native-replay-{version}", 0, *options)
+                for pair in ("recorded_vs_first", "recorded_vs_repeat", "comparison"):
+                    self.assertEqual(report[pair], dict(status="equal", publications=version))
+                self.assertEqual(report["recorded_probe_vs_repeat"]["solid_events"]["status"], "equal")
+                before = (directory / "index.json").read_bytes()
+                capture_cli(directory, *options, code=2)
+                self.assertEqual((directory / "index.json").read_bytes(), before)
+
+            wrong = root / "wrong-size.onimsg"
+            data = bytearray(batch.read_bytes())
+            struct.pack_into("<ii", data, 20, 2, 3)
+            struct.pack_into("<I", data, len(data) - 4, zlib.crc32(data[8:-4]))
+            wrong.write_bytes(data)
+            failed = capture_cli(root / "mismatch", allocation=wrong, code=2)
+            self.assertIn(b"final AllocateCells", failed.stderr)
+            self.assertFalse((root / "mismatch").exists())
+            capture_cli(root / "bad-option", "--unknown", code=2)
+            self.assertFalse((root / "bad-option").exists())
+
             original_manifest = manifest.read_bytes()
             room_cli(capture, "mixed", 2, "--recorded-probe", capture)
             room_cli(capture, "wrong-profile", 2, "--post-fetch-snapshot")

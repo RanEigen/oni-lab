@@ -469,3 +469,19 @@ python3 reference_smoke.py "$library" replay --room "$capture" 3 2 \
 `room_calls.hpp` 提供同步的 `oni::reference::RoomCalls`。在独占参考后端的调用方中传入新目录、SIM_HandleMessages 和 SIM_HandleMessage 两个函数指针。用 `messages(id, stride, count, bytes)` 提交分配批次，用 `message(id, bytes)` 提交 Load、Start、NewGameFrame 和两次空载荷 PrepareGameData。每次调用已包含后端提交，不要重复发送。输入在提交前录制，取数结果在返回给调用方之前复制。示例见 tests/room_capture.cpp。
 
 调用方负责初始化、Load 后的 snapshot、可选的安全取数后快照、关闭后端和最后的 finish。仅支持该单帧参考序列。未知消息、顺序错误或后端拒绝分配、Load、Start 或取数会使本次录制失效，不能继续封存。NewGameFrame 允许空返回。取数默认假定描述符至少有 112 个可读字节，需提前确认 ABI 及指针寿命。合成用例覆盖后端在返回前覆写输入、提前取数和忽略调用异常。此接口由调用方主动接入，未挂接游戏进程。
+
+### M2：从三份输入生成可封存的参考会话
+
+在已确认兼容参考 ABI 的独立后端上，可将一次分配批次、v15 初态和一帧区域消息交给驱动。下面以内部尺寸 3×2 为例。录制目录与回放目录均须为新目录，实验文件保留在本机。整个过程中保持共享库不变。
+
+```sh
+./build/oni-reference-init "$library" allocation.onimsg capture \
+  --load initial.simsave --start --capture-room frame.onimsg &&
+python3 seal_room.py "$library" capture 3 2 &&
+python3 reference_smoke.py "$library" replay --room capture 3 2 \
+  --driver ./build/oni-reference-init --save-tool ./build/oni-save
+```
+
+录制模式在初始化前检查最后一条分配的内尺寸与初态边框。RoomCalls 保存提交的输入、启动前快照、两次取数的帧计数和有序 SolidInfo。关闭后端后才写出完成索引。若已确认取数后的快照读取安全，可在录制和回放两条命令末尾分别追加 `--post-fetch-snapshot`，封存命令保持不变。
+
+本实验由驱动提交给定输入，Start 载荷固定为四个零字节，发布时间由驱动选择。它不采集运行中游戏的调用顺序。合成测试用独立调用方逐文件对照，再分别封存单、双快照并各自执行两次回放。实际游戏的调用点、ABI 和线程同步仍需单独验证。
