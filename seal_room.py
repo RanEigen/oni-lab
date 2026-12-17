@@ -2,14 +2,30 @@
 import argparse
 import os
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import NamedTemporaryFile
 
-from oni_lab import dump, require
+from oni_lab import digest, dump, require
 from reference_smoke import ROOM_INPUTS, check_room, room_entries, session_manifest
 
 
-def seal_room(library, directory, width, height):
+def capture_and_seal(library, directory, width, height, inputs, driver, post_fetch=False):
+    require(width > 0 and height > 0, "expected positive interior dimensions")
+    require(not os.path.lexists(directory), "capture requires a new directory")
+    library = library.resolve(strict=True)
+    batch, initial, frame = inputs
+    before = dict(library_sha256=digest(library), batch_sha256=digest(batch),
+                  initial_sha256=digest(initial), frame_sha256=digest(frame),
+                  format="oni-room-v2" if post_fetch else "oni-room-v1")
+    command = [driver, library, batch, directory, "--load", initial, "--start", "--capture-room", frame]
+    if post_fetch:
+        command.append("--post-fetch-snapshot")
+    subprocess.run(command, stdout=subprocess.DEVNULL, check=True)
+    return seal_room(library, directory, width, height, before=before)
+
+
+def seal_room(library, directory, width, height, *, before=None):
     require(width > 0 and height > 0, "expected positive interior dimensions")
     target = directory / "session.json"
     require(not target.exists(), "session.json already exists")
@@ -21,6 +37,10 @@ def seal_room(library, directory, width, height):
     summary = check_room(batch, initial, frame, directory, entries, expected)
     manifest = session_manifest(library, batch, initial, frame, snapshots[0], counts, events,
                                 post_fetch=snapshots[1] if len(entries) == 2 else None)
+
+    if before is not None:
+        for key, value in before.items():
+            require(manifest[key] == value, f"capture mismatch: {key}")
 
     # Link a complete file under its final name. A concurrent writer cannot be replaced.
     temp = NamedTemporaryFile("w", dir=directory, encoding="utf-8", delete=False)
@@ -38,16 +58,28 @@ def seal_room(library, directory, width, height):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("library", type=Path, help="simulation library used for this capture")
-    parser.add_argument("directory", type=Path, help="completed RoomRecorder directory")
+    parser.add_argument("directory", type=Path, help="completed directory or new destination with --capture")
     parser.add_argument("width", type=int, help="interior width")
     parser.add_argument("height", type=int, help="interior height")
+    parser.add_argument("--capture", nargs=3, type=Path, metavar=("BATCH", "INITIAL", "FRAME"),
+                        help="fingerprint inputs, run the reference driver and seal its recording")
+    parser.add_argument("--driver", help="capture executable (default oni-reference-init)")
+    parser.add_argument("--post-fetch-snapshot", action="store_true",
+                        help="capture a second snapshot only at a known safe backend boundary")
     args = parser.parse_args()
-    print(dump(seal_room(args.library, args.directory, args.width, args.height)))
+    if args.capture:
+        result = capture_and_seal(args.library, args.directory, args.width, args.height,
+                                  args.capture, args.driver or "oni-reference-init",
+                                  args.post_fetch_snapshot)
+    else:
+        require(args.driver is None and not args.post_fetch_snapshot, "driver options require --capture")
+        result = seal_room(args.library, args.directory, args.width, args.height)
+    print(dump(result))
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError) as error:
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
         print(dump(dict(status="error", detail=str(error))), file=sys.stderr)
         sys.exit(2)

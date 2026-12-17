@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from oni_lab import diff_snapshots
+from seal_room import capture_and_seal
 from reference_smoke import (compare_probes, compare_solid_events, probe_counts,
                              run, session_manifest, solid_batches)
 
@@ -215,6 +216,43 @@ class ReferenceInitTests(unittest.TestCase):
                 before = (directory / "index.json").read_bytes()
                 capture_cli(directory, *options, code=2)
                 self.assertEqual((directory / "index.json").read_bytes(), before)
+
+                bound = root / f"bound-{version}"
+                result = subprocess.run([
+                    sys.executable, source / "seal_room.py", lib, bound, "3", "2",
+                    "--capture", batch, initial, frame, "--driver", driver, *options], capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["format"], f"oni-room-v{version}")
+                self.assertEqual((bound / "session.json").read_bytes(), (directory / "session.json").read_bytes())
+                self.assertEqual(room_cli(bound, f"bound-check-{version}", 0, "--verify-only")["status"],
+                                 "verified")
+
+            # Replace the library after the native process exits, or alter a valid grid byte.
+            real_run = subprocess.run
+            for field in ("library_sha256", "initial_sha256", "format"):
+                target = root / field
+                backend = root / f"{field}.so"
+                backend.write_bytes(lib.read_bytes())
+
+                def changed(command, **kwargs):
+                    if field == "format":
+                        command = command[:-1]  # Simulate a driver dropping the second snapshot.
+                    result = real_run(command, **kwargs)
+                    if field == "library_sha256":
+                        backend.write_bytes(b"different library")
+                    elif field == "initial_sha256":
+                        grid = target / initial.name
+                        data = bytearray(grid.read_bytes())
+                        data[29] ^= 1
+                        grid.write_bytes(data)
+                    return result
+
+                with patch("seal_room.subprocess.run", side_effect=changed):
+                    with self.assertRaisesRegex(ValueError, field):
+                        capture_and_seal(backend, target, 3, 2, (batch, initial, frame),
+                                         driver, post_fetch=field == "format")
+                self.assertTrue((target / "index.json").exists())
+                self.assertFalse((target / "session.json").exists())
 
             wrong = root / "wrong-size.onimsg"
             data = bytearray(batch.read_bytes())
