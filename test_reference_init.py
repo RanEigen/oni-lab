@@ -31,6 +31,61 @@ class FrameProbeTests(unittest.TestCase):
 
 
 class RoomVerificationTests(unittest.TestCase):
+    def test_replay_input_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            library, batch, initial, frame = [root / name for name in ("lib", "batch", "grid", "frame")]
+            for path in (library, batch, initial, frame):
+                path.write_bytes(b"original")
+            block = struct.pack("<8sIIIiiB", b"SIMSAVE", 15, 4, 4, 0, 0, 0) + bytes(16 * 36)
+            for key, index in (("library_sha256", 1), ("batch_sha256", 2),
+                               ("initial_sha256", 5), ("frame_sha256", 8)):
+                for phase in ("first", "repeat"):
+                    with self.subTest(key=key, phase=phase):
+                        library.write_bytes(b"original")
+                        output = root / f"{key}-{phase}"
+
+                        def driver(args, **kwargs):
+                            directory = args[3]
+                            directory.mkdir()
+                            (directory / "1.simsave").write_bytes(block)
+                            (directory / "index.json").write_text(json.dumps([
+                                dict(publication=1, step=0, snapshot="1.simsave")]))
+                            (directory / "frame-probe.json").write_text(json.dumps(
+                                dict(submitted_frames=1, num_frames_processed=[0, 1])))
+                            if directory.name == phase:
+                                args[index].write_bytes(b"changed")
+                            return subprocess.CompletedProcess(args, 0)
+
+                        with patch("reference_smoke.subprocess.run", side_effect=driver), \
+                             patch("reference_smoke.diff_snapshots", return_value={"status": "equal"}):
+                            result = run(library, output, "driver", "save", (initial, frame),
+                                         allocation=(batch, 2, 2))
+                        self.assertEqual(result["status"], "different")
+                        self.assertEqual(result["boundary"], "after")
+                        self.assertEqual((result["run"], result["check"]), (phase, key))
+                        self.assertEqual(result["expected"], hashlib.sha256(b"original").hexdigest())
+                        self.assertEqual(result["actual"], hashlib.sha256(b"changed").hexdigest())
+                        self.assertEqual((output / "repeat.log").exists(), phase == "repeat")
+
+
+    def test_library_changed_before_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            library = root / "library"
+            library.write_bytes(b"original")
+
+            def stage(source, destination):
+                destination.write_bytes(b"batch")
+                library.write_bytes(b"replacement")
+
+            with patch("reference_smoke.shutil.copyfile", side_effect=stage), \
+                 patch("reference_smoke.subprocess.run") as driver:
+                result = run(library, root / "out", "driver", "save")
+            driver.assert_not_called()
+            self.assertEqual((result["status"], result["run"], result["boundary"], result["check"]),
+                             ("different", "first", "before", "library_sha256"))
+
     def test_final_allocation_matches_room(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

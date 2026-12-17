@@ -268,10 +268,27 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
         report["verified_session"] = manifest
         if verify_only:
             return dict(report, status="verified", replayed=False)
+    # Compare each boundary with the original digests, never with a fresh baseline.
+    inputs = {"library_sha256": library, "batch_sha256": batch}
+    if probe_inputs:
+        inputs.update(initial_sha256=initial, frame_sha256=frame)
+
+    def input_difference(name, boundary):
+        for key, path in inputs.items():
+            current = digest(path)
+            if current != report[key]:
+                return dict(status="different", run=name, boundary=boundary, check=key,
+                            expected=report[key], actual=current)
+        return None
+
     for name in ("first", "repeat"):
+        if difference := input_difference(name, "before"):
+            return difference
         directory = output / name
         with (output / f"{name}.log").open("w") as log:
             subprocess.run([driver, library, batch, directory, *extra], stdout=log, check=True)
+        if difference := input_difference(name, "after"):
+            return difference
         index = directory / "index.json"
         entries = snapshot_index(index)
         require([row["step"] for row in entries] == steps, "unexpected replay publication steps")
