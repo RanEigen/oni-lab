@@ -42,27 +42,13 @@ oni::capture::Bytes frame_regions(const char* path) {
 }
 
 void probe_frame(HandleMessage handle, oni::capture::Bytes& regions,
-                 oni::reference::FrameProbeRecorder& recorder, bool solid) {
-    static_assert(sizeof(void*) == 8);
+                 oni::reference::FrameProbeRecorder& recorder) {
     constexpr int prepare = 1078620451;
     handle(std::bit_cast<std::int32_t>(new_frame_id), static_cast<int>(regions.size()),
            reinterpret_cast<signed char*>(regions.data()));
-    for (int i = 0; i < 2; ++i) {
-        auto* update = static_cast<const unsigned char*>(handle(prepare, 0, nullptr));
-        if (!update) throw std::runtime_error("reference PrepareGameData returned null");
-        std::int32_t processed;
-        std::memcpy(&processed, update, sizeof(processed));
-        if (solid) {
-            // x86_64 Rust profile only: GameDataUpdate is packed to 4 bytes.
-            std::int32_t count;
-            const void* records;
-            std::memcpy(&count, update + 100, sizeof(count));
-            std::memcpy(&records, update + 104, sizeof(records));
-            recorder.record(processed, count, records);
-        } else {
-            recorder.record(processed);
-        }
-    }
+    // The native API returns no length. These are reference ABI assumptions.
+    for (int i = 0; i < 2; ++i)
+        recorder.record_update(handle(prepare, 0, nullptr), recorder.required_prefix());
 }
 
 int main(int argc, char** argv) try {
@@ -121,7 +107,7 @@ int main(int argc, char** argv) try {
                 std::array<signed char, 4> payload{};
                 if (!handle_message(start_id, payload.size(), payload.data()))
                     throw std::runtime_error("reference Start returned null");
-                if (probe) probe_frame(handle_message, regions, observations, solid);
+                if (probe) probe_frame(handle_message, regions, observations);
                 if (post_fetch) recorder.publish(1, begin, end, origin_x, origin_y);
             }
         }

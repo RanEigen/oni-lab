@@ -45,14 +45,9 @@ int main(int argc, char** argv) try {
         room.frame(regions);
         SIM_HandleMessage(std::bit_cast<int>(3519640899u), regions.size(), data(regions));
         for (int i = 0; i < (mode == "short" ? 1 : 2); ++i) {
-            auto* update = static_cast<unsigned char*>(SIM_HandleMessage(1078620451, 0, nullptr));
-            if (!update) return 3;
-            std::int32_t processed, count;
-            const void* events;
-            std::memcpy(&processed, update, 4);
-            std::memcpy(&count, update + 100, 4);
-            std::memcpy(&events, update + 104, sizeof(events));
-            room.fetch(processed, count, events);
+            auto* update = SIM_HandleMessage(1078620451, 0, nullptr);
+            if (i == 1 && mode == "null-update") update = nullptr;
+            room.fetch_update(update, mode == "short-update" ? 111 : 112);
         }
         if (mode == "post" || mode == "duplicate") room.post_fetch_snapshot(SIM_BeginSave, SIM_EndSave);
         if (mode == "duplicate") room.post_fetch_snapshot(SIM_BeginSave, SIM_EndSave);

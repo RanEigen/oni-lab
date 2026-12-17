@@ -26,6 +26,29 @@ class FrameProbeRecorder {
 public:
     explicit FrameProbeRecorder(bool solid) : solid_(solid) {}
 
+    // x86_64 reference GameDataUpdate, Pack=4. The caller guarantees the
+    // readable prefix and the lifetime of any referenced records until return.
+    std::size_t required_prefix() const {
+        return solid_ ? 112 : sizeof(std::int32_t);
+    }
+
+    void record_update(const void* update, std::size_t readable) {
+        static_assert(sizeof(void*) == 8);
+        capture::check(update, "reference PrepareGameData returned null");
+        capture::check(readable >= required_prefix(),
+                       "short PrepareGameData prefix");
+        std::int32_t processed;
+        std::memcpy(&processed, update, sizeof(processed));
+        if (!solid_) return record(processed);
+
+        const auto* bytes = static_cast<const unsigned char*>(update);
+        std::int32_t count;
+        const void* records;
+        std::memcpy(&count, bytes + 100, sizeof(count));
+        std::memcpy(&records, bytes + 104, sizeof(records));
+        record(processed, count, records);
+    }
+
     void record(std::int32_t processed) {
         capture::check(!solid_, "expected SolidInfo batch");
         capture::check(next_ < counts_.size(), "too many fetches");

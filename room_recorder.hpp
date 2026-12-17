@@ -25,6 +25,12 @@ class RoomRecorder {
         stage_ = next;
     }
 
+    template<class Action>
+    void fetch_step(Action action) {
+        const bool first = stage_ == Stage::first;
+        step(first ? Stage::first : Stage::second, first ? Stage::second : Stage::finish, action);
+    }
+
     template<class Write>
     void save(const char* name, Write write) {
         std::ofstream out;
@@ -75,9 +81,11 @@ public:
     }
 
     void fetch(std::int32_t processed, std::int32_t count, const void* records) {
-        const bool first = stage_ == Stage::first;
-        step(first ? Stage::first : Stage::second, first ? Stage::second : Stage::finish,
-             [&] { probe_.record(processed, count, records); });
+        fetch_step([&] { probe_.record(processed, count, records); });
+    }
+
+    void fetch_update(const void* update, std::size_t readable) {
+        fetch_step([&] { probe_.record_update(update, readable); });
     }
 
     // Step 1 counts submitted frames, not confirmed simulation ticks.

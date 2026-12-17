@@ -457,3 +457,9 @@ python3 reference_smoke.py "$library" replay --room "$capture" 3 2 \
 ```
 
 双快照回放须在确认第二次取数后能安全读取快照时显式追加 `--post-fetch-snapshot`。目录入口始终核对计数及两批 SolidInfo，拒绝与单独的录制路径混用。它与封存共用文件名、普通文件及发布序列检查，另要求 session.json 是普通文件且非符号链接。仍可传入 `--recorded-library-sha256` 额外核对库指纹。退出码 0 表示所选操作通过，1 表示指纹或回放结果不同，2 表示参数、格式或执行错误。
+
+### M2：录制与回放共用 PrepareGameData 读取逻辑
+
+在已核对的 x86_64 参考布局下，可在每次 PrepareGameData 返回后立即调用 `room.fetch_update(update, readable)`。readable 是调用方保证可读的字节数。录制与回放共用 FrameProbeRecorder::record_update，按 Pack=4 从偏移 0、100、104 读取帧计数、事件数和指针，在返回前复制事件。仅计数模式只读取前 4 字节。原有传入已拆分字段的 fetch 仍可用。
+
+合成测试覆盖非对齐描述符、两次取数复用缓冲区、空返回、缺失事件数组及不足 112 字节的事件描述符。原生接口未返回长度，回放驱动使用参考布局假定的最小长度。长度检查无法确认任意地址可读，实际调用前仍需核实目标 ABI 和事件数组的生命周期。

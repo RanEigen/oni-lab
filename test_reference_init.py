@@ -154,7 +154,8 @@ class ReferenceInitTests(unittest.TestCase):
                             source / "tests/reference_init_backend.cpp", "-o", lib], check=True)
             subprocess.run([cxx, "-std=c++23", source / "tests/room_capture.cpp", lib, "-lz",
                             "-o", caller], check=True)
-            for mode in ("truncated", "skip-snapshot", "bad-start", "short", "extra", "duplicate"):
+            for mode in ("truncated", "skip-snapshot", "bad-start", "short", "extra", "duplicate",
+                         "null-update", "short-update"):
                 target = root / mode
                 result = subprocess.run([caller, target, mode], capture_output=True)
                 self.assertEqual(result.returncode, 1, (mode, result.stderr))
