@@ -183,7 +183,7 @@ def check_room(batch, initial, frame, baseline, staged, expected):
 
 def run(library, output, driver, save_tool, probe_inputs=None, solid_events=False, allocation=None,
         recorded_index=None, recorded_probe=None, recorded_library_sha256=None, recorded_session=None,
-        post_fetch=False, verify_only=False, room=None, require_processed=False):
+        post_fetch=False, verify_only=False, room=None, require_processed=False, require_interior_change=False):
     if room is not None:
         require(not any((allocation, probe_inputs, recorded_index, recorded_probe, recorded_session)),
                 "--room cannot be combined with separate recording paths")
@@ -220,6 +220,8 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
     require(not verify_only or recorded_session is not None, "--verify-only requires --recorded-session")
     require(not require_processed or (probe_inputs and not verify_only),
             "--require-processed requires a live --probe or --room replay")
+    require(not require_interior_change or (post_fetch and not verify_only),
+            "--require-interior-change requires a live --post-fetch-snapshot replay")
     steps = [0, 1] if post_fetch else [0]
     if recorded_session is not None:
         require(all((allocation, probe_inputs, recorded_index, recorded_probe, solid_events)),
@@ -382,6 +384,15 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
         }
     if require_processed and report["status"] == "equal" and not all(report["positive_frame_count"].values()):
         report.update(status="inconclusive", check="no_positive_frame_count")
+    if require_interior_change and report["status"] == "equal":
+        for change in report["frame_grid_changes"].values():
+            interior = change.get("interior")
+            require(isinstance(interior, dict) and interior.get("cells") == width * height
+                    and integer(interior.get("affected_cells"))
+                    and 0 <= interior["affected_cells"] <= min(width * height, change["affected_cells"]),
+                    "expected interior grid counts from oni-save")
+            if not interior["affected_cells"]:
+                report.update(status="inconclusive", check="no_interior_change")
     return report
 
 
@@ -409,6 +420,8 @@ def main():
                         help="use v2 and save after both fetches (requires a safe backend boundary)")
     parser.add_argument("--require-processed", action="store_true",
                         help="exit 3 if matching probes never report a positive processed-frame count")
+    parser.add_argument("--require-interior-change", action="store_true",
+                        help="exit 3 if matching double snapshots show no interior cell change")
     parser.add_argument("--verify-only", action="store_true",
                         help="stage and validate a recorded session without loading the library or running tools")
     parser.add_argument("--recorded-session", type=Path, metavar="MANIFEST",
@@ -417,7 +430,7 @@ def main():
     report = run(args.library, args.output, args.driver, args.save_tool, args.probe, args.solid_events,
                  args.allocation, args.recorded_index, args.recorded_probe, args.recorded_library_sha256,
                  args.recorded_session, args.post_fetch_snapshot, args.verify_only, room=args.room,
-                 require_processed=args.require_processed)
+                 require_processed=args.require_processed, require_interior_change=args.require_interior_change)
     print(dump(report))
     return {"equal": 0, "verified": 0, "different": 1, "inconclusive": 3}[report["status"]]
 

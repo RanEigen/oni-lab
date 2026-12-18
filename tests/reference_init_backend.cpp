@@ -9,7 +9,7 @@
 namespace {
 int width, height;
 unsigned marker;
-bool queued;
+bool queued, heat_interior;
 int fetches;
 unsigned char update[112];
 std::int32_t records[4];
@@ -44,6 +44,10 @@ void* SIM_HandleMessage(int id, int size, signed char* data) {
     if (std::uint32_t(id) == 3519640899u) {
         unsigned char expected[28]{0xcd, 0xcc, 0x4c, 0x3e};
         queued = worker.joinable() && size == 28 && !std::memcmp(data, expected, 28);
+        // Synthetic contrast to the 0.2 s perimeter-only case.
+        unsigned char quarter[28]{0, 0, 0x80, 0x3e};
+        heat_interior = worker.joinable() && size == 28 && !std::memcmp(data, quarter, 28);
+        queued = queued || heat_interior;
         if (worker.joinable() && size == 56) {
             std::string line = "regions=";
             constexpr char digits[] = "0123456789abcdef";
@@ -99,6 +103,10 @@ signed char* SIM_BeginSave(int* size, int x, int y) {
         if (fetches != 2 || !released || state.size() <= 29) return nullptr;
         block = state;
         block[29] = 42;
+        if (heat_interior && width > 2 && height > 2) {
+            const float temperature = 301.0f;
+            std::memcpy(block.data() + 29 + 16 * (width + 1) + 4, &temperature, 4);
+        }
     }
     if (!block.empty()) {
         // The capture origin comes from BeginSave, independently of the Load bytes.

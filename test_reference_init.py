@@ -473,6 +473,31 @@ class ReferenceInitTests(unittest.TestCase):
             checked = room_cli(post, "short-audit", 0, "--verify-only", "--driver", root / "missing")
             self.assertFalse(checked["replayed"])
             self.assertEqual(checked["recording"]["publications"], 2)
+            strict_grid = ("--post-fetch-snapshot", "--require-processed", "--require-interior-change")
+            room_cli(capture, "single-grid", 2, "--require-interior-change")
+            room_cli(post, "audit-grid", 2, "--verify-only", *strict_grid)
+            border_only = room_cli(post, "border-only", 3, *strict_grid)
+            self.assertEqual(border_only["check"], "no_interior_change")
+            self.assertTrue(all(border_only["positive_frame_count"].values()))
+
+            # Change only elapsed time in the frame payload, then repair its CRC.
+            quarter = root / "quarter.onimsg"
+            payload = bytearray(frame.read_bytes())
+            struct.pack_into("<f", payload, 20, 0.25)
+            struct.pack_into("<I", payload, len(payload)-4, zlib.crc32(payload[8:-4]))
+            quarter.write_bytes(payload)
+            heated = root / "heated"
+            capture_and_seal(lib, heated, 3, 2, (batch, initial, quarter), driver, post_fetch=True)
+            self.assertEqual((heated / "1.simsave").read_bytes(), snapshot.read_bytes())
+            predicted = bytearray(expected)
+            struct.pack_into("<f", predicted, 29 + 16 * 6 + 4, 301.0)
+            self.assertEqual((heated / "2.simsave").read_bytes(), predicted)
+            active = room_cli(heated, "heated-replay", 0, *strict_grid)
+            for side in ("recorded", "first", "repeat"):
+                change = active["frame_grid_changes"][side]
+                self.assertEqual(change["interior"], dict(cells=6, affected_cells=1,
+                                                          first_padded_cell=dict(x=1, y=1)))
+                self.assertEqual(change["changed_by_field"]["temperature"], 1)
             short = room_cli(post, "short-v2", 0, "--post-fetch-snapshot")
             self.assertNotIn("frame_grid_changes", checked)
             self.assertNotIn("frame_grid_changes", live)
@@ -526,7 +551,7 @@ class ReferenceInitTests(unittest.TestCase):
             self.assertEqual(replay("tampered", 1)["check"], "post_fetch_sha256")
             self.assertFalse((root / "tampered/first.log").exists())
             seal()
-            mismatch = replay("changed", 1)
+            mismatch = replay("changed", 1, "--require-interior-change")
             self.assertEqual(mismatch["comparison"]["status"], "equal")
             changes = mismatch["frame_grid_changes"]
             self.assertEqual(changes["recorded"]["affected_cells"], 3)
