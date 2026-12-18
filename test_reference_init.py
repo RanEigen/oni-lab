@@ -383,6 +383,9 @@ class ReferenceInitTests(unittest.TestCase):
             capture_cli(root / "bad-option", "--unknown", code=2)
             self.assertFalse((root / "bad-option").exists())
 
+            room_cli(capture, "no-live-probe", 2, "--verify-only", "--require-processed")
+            live = room_cli(capture, "live-probe", 0, "--require-processed")
+            self.assertEqual(live["positive_frame_count"], dict(recorded=True, first=True, repeat=True))
             original_manifest = manifest.read_bytes()
             room_cli(capture, "mixed", 2, "--recorded-probe", capture)
             room_cli(capture, "wrong-profile", 2, "--post-fetch-snapshot")
@@ -661,6 +664,28 @@ class ReferenceInitTests(unittest.TestCase):
             event_file.write_text(json.dumps([[a, b], [c]]))
             opts = ("--probe", root / "border/first/1.simsave", region_file, "--solid-events",
                     "--recorded-probe", oracle, "--recorded-index", left / "index.json")
+            idle = root / "idle.so"
+            subprocess.run([cxx, "-std=c++23", "-shared", "-fPIC", "-pthread", "-DTEST_REFERENCE_BORDER",
+                            "-DTEST_ZERO_PROCESSED", source / "tests/reference_init_backend.cpp",
+                            "-o", idle], check=True)
+            self.assertEqual(smoke(idle, root / "no-probe", "--require-processed").returncode, 2)
+            mismatch = smoke(idle, root / "idle-mismatch", *opts, "--require-processed")
+            self.assertEqual(mismatch.returncode, 1, mismatch.stderr)
+            self.assertEqual(json.loads(mismatch.stdout)["positive_frame_count"],
+                             dict(recorded=True, first=False, repeat=False))
+            original_counts = counter_file.read_bytes()
+            counter_file.write_text('{"submitted_frames":1,"num_frames_processed":[0,0]}')
+            default = smoke(idle, root / "idle-default", *opts)
+            self.assertEqual(default.returncode, 0, default.stderr)
+            self.assertEqual(json.loads(default.stdout)["status"], "equal")
+            strict_idle = smoke(idle, root / "idle-strict", *opts, "--require-processed")
+            self.assertEqual(strict_idle.returncode, 3, strict_idle.stderr)
+            idle_report = json.loads(strict_idle.stdout)
+            self.assertEqual(idle_report["status"], "inconclusive")
+            self.assertEqual(idle_report["positive_frame_count"], dict(recorded=False, first=False, repeat=False))
+            self.assertEqual(idle_report["solid_events"]["events_per_fetch"], [2, 1])
+            self.assertEqual(idle_report["frame_probe"]["num_frames_processed"], [0, 0])
+            counter_file.write_bytes(original_counts)
             matched = smoke(padded, root / "matched-probe", *opts)
             self.assertEqual(matched.returncode, 0, matched.stderr)
             self.assertEqual(json.loads(matched.stdout)["recorded_probe_vs_first"]["solid_events"],

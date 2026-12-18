@@ -517,3 +517,11 @@ reference_smoke.py 在首次和重复回放的驱动启动前、正常退出后�
 reference_smoke.py 在暂存录制基准和首次回放完成时分别保留文件的 SHA-256。第二次回放结束、三方比较开始前，复核两组文件中的发布索引、各次快照及所选的取数计数和事件。即使最后三份快照相同，只要先前保存的文件指纹发生变化，也会返回 1。报告的 check 为 observation_sha256，source 标明 recorded 或 first，file 给出文件名，expected 与 actual 为前后摘要。文件缺失或不可读仍返回 2。
 
 合成测试分别改写两组文件的第二份快照、索引、帧计数和 SolidInfo。检查按字节进行，JSON 空白变化也会触发。额外读取文件会增加验收耗时。该检查不能发现两次取摘要之间改写又还原的内容。
+
+### M2：区分计数相同和观察到正处理计数
+
+在 reference_smoke.py 的 `--room` 或 `--probe` 回放命令中追加 `--require-processed`，要求各方两次 PrepareGameData 取数中至少一次 num_frames_processed 大于零。报告的 positive_frame_count 分别给出 first、repeat 以及提供录制基准时的 recorded 布尔值。该选项不可与 --verify-only 合用。
+
+若所有比较均相同但处理计数均为 [0, 0]，严格模式报告 inconclusive 和 no_positive_frame_count，退出码 3。默认比较仍返回 equal 和 0。实际分歧优先返回 different 和 1，参数、格式或执行错误返回 2。合成测试覆盖事件非空但计数为零、[0, 1] 正常通过和录制与回放计数不一致。
+
+该检查沿用两次取数，不追加轮询或模拟步。零计数只表示这两次没有观察到正值，正计数也不能单独证明本次提交帧已完成或快照读取时点安全。

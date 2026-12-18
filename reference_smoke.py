@@ -27,7 +27,10 @@ def probe_counts(directory):
 
 
 def compare_probes(first, repeat):
-    expected, actual = probe_counts(first), probe_counts(repeat)
+    return compare_counts(probe_counts(first), probe_counts(repeat))
+
+
+def compare_counts(expected, actual):
     for fetch, (a, b) in enumerate(zip(expected, actual), 1):
         if a != b:
             return dict(status="different", fetch=fetch, expected=a, actual=b)
@@ -162,7 +165,7 @@ def check_room(batch, initial, frame, baseline, staged, expected):
 
 def run(library, output, driver, save_tool, probe_inputs=None, solid_events=False, allocation=None,
         recorded_index=None, recorded_probe=None, recorded_library_sha256=None, recorded_session=None,
-        post_fetch=False, verify_only=False, room=None):
+        post_fetch=False, verify_only=False, room=None, require_processed=False):
     if room is not None:
         require(not any((allocation, probe_inputs, recorded_index, recorded_probe, recorded_session)),
                 "--room cannot be combined with separate recording paths")
@@ -197,6 +200,8 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
     require(recorded_probe is None or probe_inputs, "--recorded-probe requires --probe INITIAL FRAME")
     require(not post_fetch or recorded_session is not None, "post-fetch snapshot requires --recorded-session")
     require(not verify_only or recorded_session is not None, "--verify-only requires --recorded-session")
+    require(not require_processed or (probe_inputs and not verify_only),
+            "--require-processed requires a live --probe or --room replay")
     steps = [0, 1] if post_fetch else [0]
     if recorded_session is not None:
         require(all((allocation, probe_inputs, recorded_index, recorded_probe, solid_events)),
@@ -324,6 +329,12 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
     # Keep the original top-level fields for first vs repeat. A grid mismatch
     # must not hide independent counter or event differences in any pair.
     first, repeat = output / "first", output / "repeat"
+    if probe_inputs:
+        sources = [first, repeat]
+        if recorded_probe is not None:
+            sources.insert(0, baseline)
+        counts = {path: probe_counts(path) for path in sources}
+        report["positive_frame_count"] = {path.name: any(values) for path, values in counts.items()}
     for name, left, right in ((None, first, repeat), ("first", baseline, first),
                               ("repeat", baseline, repeat)):
         if name is None or recorded_index is not None:
@@ -332,7 +343,7 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
             if grid["status"] == "different":
                 report["status"] = "different"
         if (name is None and probe_inputs) or (name is not None and recorded_probe is not None):
-            observations = {"frame_probe": compare_probes(left, right)}
+            observations = {"frame_probe": compare_counts(counts[left], counts[right])}
             if solid_events:
                 observations["solid_events"] = compare_solid_events(left, right)
             if name is None:
@@ -341,6 +352,8 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
                 report[f"recorded_probe_vs_{name}"] = observations
             if any(check["status"] == "different" for check in observations.values()):
                 report["status"] = "different"
+    if require_processed and report["status"] == "equal" and not all(report["positive_frame_count"].values()):
+        report.update(status="inconclusive", check="no_positive_frame_count")
     return report
 
 
@@ -366,6 +379,8 @@ def main():
                         help="require the fingerprint of the simulation library used for recording")
     parser.add_argument("--post-fetch-snapshot", action="store_true",
                         help="use v2 and save after both fetches (requires a safe backend boundary)")
+    parser.add_argument("--require-processed", action="store_true",
+                        help="exit 3 if matching probes never report a positive processed-frame count")
     parser.add_argument("--verify-only", action="store_true",
                         help="stage and validate a recorded session without loading the library or running tools")
     parser.add_argument("--recorded-session", type=Path, metavar="MANIFEST",
@@ -373,9 +388,10 @@ def main():
     args = parser.parse_args()
     report = run(args.library, args.output, args.driver, args.save_tool, args.probe, args.solid_events,
                  args.allocation, args.recorded_index, args.recorded_probe, args.recorded_library_sha256,
-                 args.recorded_session, args.post_fetch_snapshot, args.verify_only, room=args.room)
+                 args.recorded_session, args.post_fetch_snapshot, args.verify_only, room=args.room,
+                 require_processed=args.require_processed)
     print(dump(report))
-    return int(report["status"] == "different")
+    return {"equal": 0, "verified": 0, "different": 1, "inconclusive": 3}[report["status"]]
 
 
 if __name__ == "__main__":

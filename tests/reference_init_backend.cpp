@@ -59,7 +59,11 @@ void* SIM_HandleMessage(int id, int size, signed char* data) {
     }
     if (id == 1078620451) {
         if (!queued || size || data) return nullptr;
+#ifdef TEST_ZERO_PROCESSED
+        std::memset(update, 0, 4);
+#else
         std::memcpy(update, &fetches, 4);
+#endif
         std::int32_t count = fetches ? 1 : 2;
         records[0] = fetches ? 9 : 7;
         records[1] = fetches ? 1 : 0;
