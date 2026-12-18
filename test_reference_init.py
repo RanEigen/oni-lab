@@ -224,6 +224,43 @@ class ReferenceInitTests(unittest.TestCase):
                         self.assertEqual(result["frame_probe"]["fetch"], 2)
                         self.assertEqual(result["solid_events"]["fetch"], 1)
 
+            # A later run must not erase evidence of an earlier discrepancy.
+            for side in ("recorded", "first"):
+                for filename in ("2.simsave", "index.json", "frame-probe.json", "solid-events.json"):
+                    with self.subTest(side=side, filename=filename):
+                        output = root / f"{side}-{filename}"
+
+                        def overwrite(args, **kwargs):
+                            if args[0] != "synthetic-driver":
+                                return real_run(args, **kwargs)
+                            directory = args[3]
+                            publish(directory, False, False)
+                            target = output / side / filename
+                            if directory.name == "first" and side == "first":
+                                if filename.endswith(".simsave"):
+                                    target.write_bytes(target.read_bytes()[:-1] + b"X")
+                                else:
+                                    target.write_bytes(target.read_bytes() + b" ")
+                            if directory.name == "repeat":
+                                if side == "first":
+                                    target.write_bytes((directory / filename).read_bytes())
+                                elif filename.endswith(".simsave"):
+                                    replacement = target.read_bytes()[:-1] + b"X"
+                                    for parent in (target.parent, output / "first", directory):
+                                        (parent / filename).write_bytes(replacement)
+                                else:
+                                    target.write_bytes(target.read_bytes() + b" ")
+                            return subprocess.CompletedProcess(args, 0)
+
+                        with patch("reference_smoke.subprocess.run", side_effect=overwrite):
+                            result = run(library, output, "synthetic-driver", os.environ["ONI_SAVE"],
+                                         probe_inputs=(initial, frame), solid_events=True,
+                                         allocation=(batch, 2, 2), recorded_index=recorded / "index.json",
+                                         recorded_probe=recorded, recorded_session=recorded / "session.json",
+                                         post_fetch=True)
+                        self.assertEqual(result["status"], "different")
+                        self.assertEqual((result["source"], result["file"]), (side, filename))
+
     def test_room_capture_and_replay(self):
         source = Path(__file__).resolve().parent
         with tempfile.TemporaryDirectory() as tmp:

@@ -223,6 +223,8 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
               "library_sha256": library_hash, "batch_sha256": digest(batch)}
     if recorded_library_sha256 is not None:
         report["recorded_library_sha256"] = recorded_library_sha256
+    # Preserve the original expectations while the two drivers run.
+    observation_hashes = {}
     baseline = output / "recorded"
     if recorded_index is not None or recorded_probe is not None:
         baseline.mkdir()
@@ -233,6 +235,8 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
         for name in names:
             shutil.copyfile(recorded_probe / name, baseline / name)
         report["recorded_probe_sha256"] = {name: digest(baseline / name) for name in names}
+        for name, fingerprint in report["recorded_probe_sha256"].items():
+            observation_hashes[baseline / name] = fingerprint
     if recorded_index is not None:
         entries = room_index if room is not None else snapshot_index(recorded_index)
         require([row["step"] for row in entries] == steps, "unexpected recorded publication steps")
@@ -242,8 +246,10 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
             shutil.copyfile(recorded_index.parent / row["snapshot"], snapshot)
             staged.append(dict(row, snapshot=snapshot.name))
             report[field] = digest(snapshot)
+            observation_hashes[snapshot] = report[field]
         baseline_index = baseline / "index.json"
         baseline_index.write_text(dump(staged) + "\n")
+        observation_hashes[baseline_index] = digest(baseline_index)
     extra = []
     if probe_inputs:
         initial, frame = output / "initial.simsave", output / "frame.onimsg"
@@ -298,6 +304,21 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
             if layout != expected:
                 return dict(report, status="different", run=name, publication=row["publication"],
                             expected=expected, actual=layout)
+        if name == "first":
+            observation_hashes[index] = digest(index)
+            for row in entries:
+                snapshot = directory / row["snapshot"]
+                observation_hashes[snapshot] = digest(snapshot)
+            if probe_inputs:
+                observation_hashes[directory / "frame-probe.json"] = digest(directory / "frame-probe.json")
+                if solid_events:
+                    observation_hashes[directory / "solid-events.json"] = digest(directory / "solid-events.json")
+
+    for path, original in observation_hashes.items():
+        current = digest(path)
+        if current != original:
+            return dict(status="different", check="observation_sha256", source=path.parent.name,
+                        file=path.name, expected=original, actual=current)
     report.update(layout=layout, status="equal")
 
     # Keep the original top-level fields for first vs repeat. A grid mismatch
