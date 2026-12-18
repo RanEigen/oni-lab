@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from oni_lab import diff_snapshots
 from seal_room import capture_and_seal
-from reference_smoke import (compare_probes, compare_solid_events, probe_counts,
+from reference_smoke import (frame_grid_change, compare_probes, compare_solid_events, probe_counts,
                              run, session_manifest, solid_batches)
 
 
@@ -156,6 +156,21 @@ class RoomVerificationTests(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv("ONI_SAVE"), "requires built oni-save")
 class ReferenceInitTests(unittest.TestCase):
+    def test_frame_grid_change_ignores_options_but_checks_origin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            before, after = Path(tmp) / "a", Path(tmp) / "b"
+            block = bytearray(struct.pack("<8sIIIiiB", b"SIMSAVE", 15, 4, 4, -2, 3, 0) + bytes(16 * 36))
+            before.write_bytes(block)
+            block[28] = 1
+            after.write_bytes(block)
+            change = frame_grid_change(before, after, os.environ["ONI_SAVE"])
+            self.assertEqual((change["status"], change["affected_cells"], change["padded_bounds"]),
+                             ("equal", 0, None))
+            block[20] ^= 1
+            after.write_bytes(block)
+            self.assertEqual(frame_grid_change(before, after, os.environ["ONI_SAVE"]),
+                             dict(status="unaligned", reason="origin"))
+
     def test_divergent_replays_keep_independent_observations(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -459,6 +474,14 @@ class ReferenceInitTests(unittest.TestCase):
             self.assertFalse(checked["replayed"])
             self.assertEqual(checked["recording"]["publications"], 2)
             short = room_cli(post, "short-v2", 0, "--post-fetch-snapshot")
+            self.assertNotIn("frame_grid_changes", checked)
+            self.assertNotIn("frame_grid_changes", live)
+            self.assertEqual(short["status"], "equal")
+            for side in ("recorded", "first", "repeat"):
+                change = short["frame_grid_changes"][side]
+                self.assertEqual((change["cells"], change["affected_cells"]), (20, 1))
+                self.assertEqual(change["changed_by_field"]["element_hash"], 1)
+                self.assertEqual(change["padded_bounds"], dict(min_x=0, min_y=0, max_x=0, max_y=0))
             self.assertEqual(short["recorded_vs_repeat"], {"status": "equal", "publications": 2})
             self.assertEqual(short["recorded_probe_vs_first"]["solid_events"]["status"], "equal")
             audit = replay("audit", 0, "--verify-only", "--driver", root / "missing",
@@ -503,6 +526,10 @@ class ReferenceInitTests(unittest.TestCase):
             seal()
             mismatch = replay("changed", 1)
             self.assertEqual(mismatch["comparison"]["status"], "equal")
+            changes = mismatch["frame_grid_changes"]
+            self.assertEqual(changes["recorded"]["affected_cells"], 3)
+            self.assertEqual(changes["first"]["affected_cells"], 1)
+            self.assertEqual(changes["repeat"], changes["first"])
             delta = mismatch["recorded_vs_first"]
             self.assertEqual((delta["publication"], delta["step"]), (2, 1))
             snap = delta["snapshot"]

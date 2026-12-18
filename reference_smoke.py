@@ -143,6 +143,24 @@ def room_entries(directory):
     return entries
 
 
+def frame_grid_change(before, after, tool):
+    """Compare the two publication boundaries within a single v2 run."""
+    layout, origin = grid_header(before)
+    shape, start = grid_header(after)
+    if layout != shape or origin != start:
+        return dict(status="unaligned", reason="dimensions" if layout != shape else "origin")
+    result = subprocess.run([tool, "grid-diff", before, after], capture_output=True, text=True)
+    require(result.returncode in (0, 1), f"frame grid comparison failed: {result.stderr.strip()}")
+    change = json.loads(result.stdout, object_pairs_hook=unique)
+    require(isinstance(change, dict) and change.get("status") == ("different" if result.returncode else "equal")
+            and change.get("cells") == layout["width"] * layout["height"]
+            and integer(change.get("affected_cells"))
+            and 0 <= change["affected_cells"] <= change["cells"]
+            and bool(change["affected_cells"]) == bool(result.returncode),
+            "inconsistent grid-diff output")
+    return change
+
+
 def check_room(batch, initial, frame, baseline, staged, expected):
     allocations, last = message_records(batch, 1092408308, 10)
     width, height = struct.unpack_from("<ii", last)
@@ -292,6 +310,9 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
                             expected=report[key], actual=current)
         return None
 
+    pairs = {}
+    if post_fetch:
+        pairs["recorded"] = [baseline / row["snapshot"] for row in staged]
     for name in ("first", "repeat"):
         if difference := input_difference(name, "before"):
             return difference
@@ -309,6 +330,8 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
             if layout != expected:
                 return dict(report, status="different", run=name, publication=row["publication"],
                             expected=expected, actual=layout)
+        if post_fetch:
+            pairs[name] = [directory / row["snapshot"] for row in entries]
         if name == "first":
             observation_hashes[index] = digest(index)
             for row in entries:
@@ -352,6 +375,11 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
                 report[f"recorded_probe_vs_{name}"] = observations
             if any(check["status"] == "different" for check in observations.values()):
                 report["status"] = "different"
+    if post_fetch:
+        # A change within a run is independent of agreement between runs.
+        report["frame_grid_changes"] = {
+            name: frame_grid_change(before, after, save_tool) for name, (before, after) in pairs.items()
+        }
     if require_processed and report["status"] == "equal" and not all(report["positive_frame_count"].values()):
         report.update(status="inconclusive", check="no_positive_frame_count")
     return report

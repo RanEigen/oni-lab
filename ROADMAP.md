@@ -525,3 +525,9 @@ reference_smoke.py 在暂存录制基准和首次回放完成时分别保留文�
 若所有比较均相同但处理计数均为 [0, 0]，严格模式报告 inconclusive 和 no_positive_frame_count，退出码 3。默认比较仍返回 equal 和 0。实际分歧优先返回 different 和 1，参数、格式或执行错误返回 2。合成测试覆盖事件非空但计数为零、[0, 1] 正常通过和录制与回放计数不一致。
 
 该检查沿用两次取数，不追加轮询或模拟步。零计数只表示这两次没有观察到正值，正计数也不能单独证明本次提交帧已完成或快照读取时点安全。
+
+### M2：查看一次运行中两次发布之间的格子变化
+
+双快照回放完成后，reference_smoke.py 的 frame_grid_changes 分别列出 recorded、first、repeat 三次运行各自从 Start 前到第二次取数后发生的变化。沿用 oni-save grid-diff 逐位比较九个格子字段。affected_cells 统计至少一个字段改变的格子，changed_by_field 逐字段计数，padded_bounds 标出带边框坐标的最小包围矩形。没有格子变化时范围为 null。仅保存选项改变不计入格子变化，原点不同则标为 unaligned。
+
+这里的 different 表示同一次运行内的格子发生变化。三次运行若在相应发布上完全一致，顶层仍可为 equal。统计不证明提交帧已处理，也不改变 --require-processed 的判定。单快照与 --verify-only 不执行这三次额外比较。合成测试中三方各改变一个格子，另在录制端加入三个字段的位差后，录制端累计三个格子变化，两次回放仍各为一个。
