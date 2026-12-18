@@ -9,13 +9,31 @@
 #include <optional>
 #include "snapshot_recorder.hpp"
 #include <dlfcn.h>
+#include <link.h>
 #include <iostream>
 #include <memory>
+
+// dlsym(handle, ...) also searches dependencies. The recorded fingerprint
+// covers the selected object only, so require its own entry points.
+bool owns_export(void* library, void* address) {
+    link_map* selected = nullptr;
+    if (dlinfo(library, RTLD_DI_LINKMAP, &selected) != 0 || !selected) return false;
+    Dl_info info{};
+#ifdef __GLIBC__
+    void* owner = nullptr;
+    return dladdr1(address, &info, &owner, RTLD_DL_LINKMAP) != 0 && owner == selected;
+#else
+    return dladdr(address, &info) != 0 && info.dli_fname && selected->l_name &&
+           std::filesystem::equivalent(info.dli_fname, selected->l_name);
+#endif
+}
 
 template<class Function>
 Function symbol(void* library, const char* name) {
     auto address = dlsym(library, name);
     if (!address) throw std::runtime_error(std::string("missing reference export: ") + name);
+    if (!owns_export(library, address))
+        throw std::runtime_error(std::string("foreign reference export: ") + name);
     return reinterpret_cast<Function>(address);
 }
 

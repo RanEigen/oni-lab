@@ -17,6 +17,32 @@ from reference_smoke import (compare_probes, compare_solid_events, probe_counts,
 
 
 class FrameProbeTests(unittest.TestCase):
+    def test_reference_exports_belong_to_selected_library(self):
+        source = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            driver, library, wrapper = (root / name for name in ("driver", "direct.so", "wrapper.so"))
+            cxx = os.getenv("CXX", "c++")
+            subprocess.run([cxx, "-std=c++23", source / "oni_reference_init.cpp", "-lz", "-ldl",
+                            "-o", driver], check=True)
+            subprocess.run([cxx, "-std=c++23", "-shared", "-fPIC", "-pthread",
+                            source / "tests/reference_init_backend.cpp", "-o", library], check=True)
+            # The wrapper supplies only SIM_Shutdown. dlsym can find all other
+            # entries in its dependency, even though they are absent here.
+            subprocess.run([cxx, "-shared", "-fPIC", "-x", "c++", "-", "-x", "none",
+                            "-Wl,--no-as-needed", library, "-o", wrapper],
+                           input=b'extern "C" void SIM_Shutdown() {}', check=True)
+            alias = root / "alias.so"
+            alias.symlink_to(library)
+            batch = source / "examples/allocate-4x4.onimsg"
+            subprocess.run([driver, alias, batch, root / "ok"], check=True)
+            rejected = root / "rejected"
+            result = subprocess.run([driver, wrapper, batch, rejected], capture_output=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(b"foreign reference export: SIM_Initialize", result.stderr)
+            self.assertFalse(rejected.exists())
+
+
     def test_capture_borrowed_events(self):
         source = Path(__file__).resolve().parent
         with tempfile.TemporaryDirectory() as tmp:
