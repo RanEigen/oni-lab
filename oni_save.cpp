@@ -208,7 +208,9 @@ std::string_view grid_mismatch(const Save& a, const Save& b) {
 int write_grid_diff(const Save& a, const Save& b) {
     const size_t count = size_t(a.width) * a.height;
     std::array<size_t, std::size(grid_fields)> changes{};
-    size_t affected = 0;
+    size_t affected = 0, inside = 0;
+    size_t first_inside = count;
+    const size_t interior = a.width > 2 && a.height > 2 ? size_t(a.width - 2) * (a.height - 2) : 0;
     size_t min_x = a.width, min_y = a.height, max_x = 0, max_y = 0;
     for (size_t cell = 0; cell < count; ++cell) {
         bool changed = false;
@@ -223,6 +225,10 @@ int write_grid_diff(const Save& a, const Save& b) {
         if (changed) {
             ++affected;
             const size_t x = cell % a.width, y = cell / a.width;
+            if (x > 0 && y > 0 && x + 1 < a.width && y + 1 < a.height) {
+                if (!inside) first_inside = cell;
+                ++inside;
+            }
             min_x = std::min(min_x, x);
             min_y = std::min(min_y, y);
             max_x = std::max(max_x, x);
@@ -230,7 +236,16 @@ int write_grid_diff(const Save& a, const Save& b) {
         }
     }
     std::cout << R"({"status":")" << (affected ? "different" : "equal") << R"(","cells":)" << count
-              << R"(,"affected_cells":)" << affected << R"(,"changed_by_field":{)";
+              << R"(,"affected_cells":)" << affected
+              << R"(,"perimeter":{"cells":)" << count - interior
+              << R"(,"affected_cells":)" << affected - inside
+              << R"(},"interior":{"cells":)" << interior
+              << R"(,"affected_cells":)" << inside << R"(,"first_padded_cell":)";
+    if (inside)
+        std::cout << R"({"x":)" << first_inside % a.width << R"(,"y":)" << first_inside / a.width << '}';
+    else
+        std::cout << "null";
+    std::cout << R"(},"changed_by_field":{)";
     for (size_t k = 0; k < changes.size(); ++k) {
         if (k) std::cout << ',';
         std::cout << '"' << grid_fields[k].name << "\":" << changes[k];

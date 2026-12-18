@@ -480,6 +480,8 @@ class ReferenceInitTests(unittest.TestCase):
             for side in ("recorded", "first", "repeat"):
                 change = short["frame_grid_changes"][side]
                 self.assertEqual((change["cells"], change["affected_cells"]), (20, 1))
+                self.assertEqual(change["interior"], dict(cells=6, affected_cells=0, first_padded_cell=None))
+                self.assertEqual(change["perimeter"], dict(cells=14, affected_cells=1))
                 self.assertEqual(change["changed_by_field"]["element_hash"], 1)
                 self.assertEqual(change["padded_bounds"], dict(min_x=0, min_y=0, max_x=0, max_y=0))
             self.assertEqual(short["recorded_vs_repeat"], {"status": "equal", "publications": 2})
@@ -528,6 +530,8 @@ class ReferenceInitTests(unittest.TestCase):
             self.assertEqual(mismatch["comparison"]["status"], "equal")
             changes = mismatch["frame_grid_changes"]
             self.assertEqual(changes["recorded"]["affected_cells"], 3)
+            self.assertEqual(changes["recorded"]["interior"]["affected_cells"], 2)
+            self.assertEqual(changes["recorded"]["perimeter"]["affected_cells"], 1)
             self.assertEqual(changes["first"]["affected_cells"], 1)
             self.assertEqual(changes["repeat"], changes["first"])
             delta = mismatch["recorded_vs_first"]
@@ -537,6 +541,8 @@ class ReferenceInitTests(unittest.TestCase):
                              ("temperature", 3, 1))
             grid = snap["grid"]
             self.assertEqual((grid["cells"], grid["affected_cells"]), (20, 2))
+            self.assertEqual(grid["interior"], dict(cells=6, affected_cells=2, first_padded_cell=dict(x=3, y=1)))
+            self.assertEqual(grid["perimeter"], dict(cells=14, affected_cells=0))
             self.assertEqual(grid["padded_bounds"], dict(min_x=1, min_y=1, max_x=3, max_y=2))
             self.assertEqual({k: v for k, v in grid["changed_by_field"].items() if v},
                              dict(temperature=1, disease_count=1, wall_temperature=1))

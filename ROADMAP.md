@@ -531,3 +531,9 @@ reference_smoke.py 在暂存录制基准和首次回放完成时分别保留文�
 双快照回放完成后，reference_smoke.py 的 frame_grid_changes 分别列出 recorded、first、repeat 三次运行各自从 Start 前到第二次取数后发生的变化。沿用 oni-save grid-diff 逐位比较九个格子字段。affected_cells 统计至少一个字段改变的格子，changed_by_field 逐字段计数，padded_bounds 标出带边框坐标的最小包围矩形。没有格子变化时范围为 null。仅保存选项改变不计入格子变化，原点不同则标为 unaligned。
 
 这里的 different 表示同一次运行内的格子发生变化。三次运行若在相应发布上完全一致，顶层仍可为 equal。统计不证明提交帧已处理，也不改变 --require-processed 的判定。单快照与 --verify-only 不执行这三次额外比较。合成测试中三方各改变一个格子，另在录制端加入三个字段的位差后，录制端累计三个格子变化，两次回放仍各为一个。
+
+### M2：区分内部格子与最外一圈的变化
+
+重新构建 oni-save 后，grid-diff 和 snapshot-diff 的可对齐格子统计分别给出 interior 与 perimeter 的 cells、affected_cells。双快照回放也会在 frame_grid_changes 中保留这些字段。interior.first_padded_cell 是按行优先顺序遇到的第一个变化内部格子，坐标从带边框网格的 (0,0) 开始。内部没有变化时为 null。
+
+最外一圈按几何位置划分，角点只计一次，宽或高不超过 2 时全部归入外围。对参考布局的 5×4 网格，内部为 3×2，外围有 14 格。合成后端只改变 (0,0) 时内部变化数为零，额外改变 (3,1) 和 (1,2) 后内部变化数为二。外围仍参与全网格一致性判定。其他布局中的外围不一定是填充格，统计也无法判断实际房间墙体的位置。
