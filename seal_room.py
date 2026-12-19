@@ -8,11 +8,11 @@ from tempfile import NamedTemporaryFile
 
 from oni_lab import digest, dump, require
 from reference_smoke import (ROOM_INPUTS, check_driver_timeout, check_room, check_room_inputs,
-                             padded_layout, room_entries, run_driver, session_manifest)
+                             library_difference, padded_layout, room_entries, run_driver, session_manifest)
 
 
 def capture_and_seal(library, directory, width, height, inputs, driver, post_fetch=False,
-                     driver_timeout=None, capture_log=None):
+                     driver_timeout=None, capture_log=None, expected_library_sha256=None):
     check_driver_timeout(driver_timeout)
     expected = padded_layout(width, height)
     require(not os.path.lexists(directory), "capture requires a new directory")
@@ -22,6 +22,9 @@ def capture_and_seal(library, directory, width, height, inputs, driver, post_fet
     before = dict(library_sha256=digest(library), batch_sha256=digest(batch),
                   initial_sha256=digest(initial), frame_sha256=digest(frame),
                   format="oni-room-v2" if post_fetch else "oni-room-v1")
+    if expected_library_sha256 is not None:
+        if difference := library_difference(expected_library_sha256, before["library_sha256"]):
+            return difference
     command = [driver, library, batch, directory, "--load", initial, "--start", "--capture-room", frame]
     if post_fetch:
         command.append("--post-fetch-snapshot")
@@ -68,6 +71,8 @@ def main():
     parser.add_argument("height", type=int, help="interior height")
     parser.add_argument("--capture", nargs=3, type=Path, metavar=("BATCH", "INITIAL", "FRAME"),
                         help="fingerprint inputs, run the reference driver and seal its recording")
+    parser.add_argument("--expected-library-sha256", metavar="HASH",
+                        help="check the selected library against preflight before starting capture")
     parser.add_argument("--driver", help="capture executable (default oni-reference-init)")
     parser.add_argument("--capture-log", type=Path, help="save private native output to a new file")
     parser.add_argument("--driver-timeout", type=float, metavar="SECONDS",
@@ -79,13 +84,16 @@ def main():
         result = capture_and_seal(args.library, args.directory, args.width, args.height,
                                   args.capture, args.driver or "oni-reference-init",
                                   args.post_fetch_snapshot, driver_timeout=args.driver_timeout,
-                                  capture_log=args.capture_log)
+                                  capture_log=args.capture_log,
+                                  expected_library_sha256=args.expected_library_sha256)
     else:
         require(args.driver is None and args.driver_timeout is None and not args.post_fetch_snapshot
-                and args.capture_log is None,
+                and args.capture_log is None and args.expected_library_sha256 is None,
                 "driver options require --capture")
         result = seal_room(args.library, args.directory, args.width, args.height)
     print(dump(result))
+    if result["status"] == "different":
+        sys.exit(1)
 
 
 if __name__ == "__main__":

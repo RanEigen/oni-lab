@@ -128,6 +128,15 @@ def grid_header(path):
 ROOM_INPUTS = ("allocation.onimsg", "initial.simsave", "frame.onimsg", "frame-probe.json", "solid-events.json")
 
 
+def library_difference(expected, actual):
+    require(re.fullmatch(r"[0-9a-fA-F]{64}", expected),
+            "expected a 64-digit hexadecimal library SHA-256")
+    if actual != expected.lower():
+        return dict(status="different", check="library_sha256",
+                    expected=expected.lower(), actual=actual)
+    return None
+
+
 def room_entries(directory):
     """Validate a quiescent RoomRecorder directory before sealing or staging it."""
     def member(name):
@@ -277,12 +286,9 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
     library = Path(library).resolve(strict=True)
     library_hash = digest(library)
     if recorded_library_sha256 is not None:
-        require(re.fullmatch(r"[0-9a-fA-F]{64}", recorded_library_sha256),
-                "expected a 64-digit hexadecimal recorded library SHA-256")
-        recorded_library_sha256 = recorded_library_sha256.lower()
-        if library_hash != recorded_library_sha256:
-            return dict(status="different", check="library_sha256",
-                        expected=recorded_library_sha256, actual=library_hash)
+        if difference := library_difference(recorded_library_sha256, library_hash):
+            return difference
+        recorded_library_sha256 = library_hash
     output.mkdir()
     batch = output / "allocation.onimsg"
     shutil.copyfile(source, batch)

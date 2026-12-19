@@ -506,6 +506,24 @@ class ReferenceInitTests(unittest.TestCase):
                 self.assertEqual(result.returncode, code, (result.stdout, result.stderr))
                 return result
 
+            fingerprint = record["library_sha256"]
+            wrong = ("1" if fingerprint[0] == "0" else "0") + fingerprint[1:]
+            for expected, code in ((wrong, 1), ("g" * 64, 2), (fingerprint[:-1], 2)):
+                with self.subTest(expected=expected):
+                    target, log = root / "rejected", root / "rejected.log"
+                    result = subprocess.run([
+                        sys.executable, source / "seal_room.py", lib, target, "3", "2",
+                        "--capture", batch, initial, frame, "--driver", driver, "--capture-log", log,
+                        "--expected-library-sha256", expected], capture_output=True)
+                    self.assertEqual(result.returncode, code, result.stderr)
+                    self.assertFalse(target.exists())
+                    self.assertFalse(log.exists())
+                    if code == 1:
+                        self.assertEqual(json.loads(result.stdout), dict(
+                            status="different", check="library_sha256", expected=wrong, actual=fingerprint))
+                    else:
+                        self.assertIn("SHA-256", json.loads(result.stderr)["detail"])
+
             for version, options in ((1, []), (2, ["--post-fetch-snapshot"])):
                 directory = root / f"native-{version}"
                 result = capture_cli(directory, *options)
@@ -525,6 +543,7 @@ class ReferenceInitTests(unittest.TestCase):
                 bound = root / f"bound-{version}"
                 result = subprocess.run([
                     sys.executable, source / "seal_room.py", lib, bound, "3", "2",
+                    "--expected-library-sha256", fingerprint.upper(),
                     "--capture", batch, initial, frame, "--driver", driver, "--driver-timeout", "30", *options], capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(result.stdout)["format"], f"oni-room-v{version}")
