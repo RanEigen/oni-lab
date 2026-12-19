@@ -1,6 +1,7 @@
 """Compare independent allocation and frame replays under the Rust reference profile."""
 import argparse
 import json
+import math
 from itertools import zip_longest
 import re
 import shutil
@@ -191,9 +192,25 @@ def check_room(batch, initial, frame, baseline, staged, expected):
                 events_per_fetch=[len(batch) for batch in events])
 
 
+def check_driver_timeout(seconds):
+    require(seconds is None or (math.isfinite(seconds) and seconds > 0),
+            "--driver-timeout must be finite and positive")
+
+
+def run_driver(command, stage, stdout, timeout):
+    try:
+        subprocess.run(command, stdout=stdout, check=True, timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        # Omit command arguments (private library and recording paths).
+        raise ValueError(f"{stage} driver timed out after {timeout:g} seconds") from error
+
+
 def run(library, output, driver, save_tool, probe_inputs=None, solid_events=False, allocation=None,
         recorded_index=None, recorded_probe=None, recorded_library_sha256=None, recorded_session=None,
-        post_fetch=False, verify_only=False, room=None, require_processed=False, require_interior_change=False):
+        post_fetch=False, verify_only=False, room=None, require_processed=False, require_interior_change=False,
+        driver_timeout=None):
+    check_driver_timeout(driver_timeout)
+    require(not verify_only or driver_timeout is None, "--driver-timeout requires a live replay")
     if room is not None:
         require(not any((allocation, probe_inputs, recorded_index, recorded_probe, recorded_session)),
                 "--room cannot be combined with separate recording paths")
@@ -328,7 +345,7 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
             return difference
         directory = output / name
         with (output / f"{name}.log").open("w") as log:
-            subprocess.run([driver, library, batch, directory, *extra], stdout=log, check=True)
+            run_driver([driver, library, batch, directory, *extra], name, log, driver_timeout)
         if difference := input_difference(name, "after"):
             return difference
         index = directory / "index.json"
@@ -418,6 +435,8 @@ def main():
     parser.add_argument("library", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--driver", default="oni-reference-init")
+    parser.add_argument("--driver-timeout", type=float, metavar="SECONDS",
+                        help="limit each replay driver separately (default unlimited)")
     parser.add_argument("--save-tool", default="oni-save")
     parser.add_argument("--room", nargs=3, metavar=("DIRECTORY", "WIDTH", "HEIGHT"),
                         help="use one sealed RoomRecorder directory and its expected interior dimensions")
@@ -447,7 +466,8 @@ def main():
     report = run(args.library, args.output, args.driver, args.save_tool, args.probe, args.solid_events,
                  args.allocation, args.recorded_index, args.recorded_probe, args.recorded_library_sha256,
                  args.recorded_session, args.post_fetch_snapshot, args.verify_only, room=args.room,
-                 require_processed=args.require_processed, require_interior_change=args.require_interior_change)
+                 require_processed=args.require_processed, require_interior_change=args.require_interior_change,
+                 driver_timeout=args.driver_timeout)
     print(dump(report))
     return {"equal": 0, "verified": 0, "different": 1, "inconclusive": 3}[report["status"]]
 

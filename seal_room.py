@@ -7,11 +7,13 @@ import sys
 from tempfile import NamedTemporaryFile
 
 from oni_lab import digest, dump, require
-from reference_smoke import (ROOM_INPUTS, check_room, check_room_inputs, padded_layout,
-                             room_entries, session_manifest)
+from reference_smoke import (ROOM_INPUTS, check_driver_timeout, check_room, check_room_inputs,
+                             padded_layout, room_entries, run_driver, session_manifest)
 
 
-def capture_and_seal(library, directory, width, height, inputs, driver, post_fetch=False):
+def capture_and_seal(library, directory, width, height, inputs, driver, post_fetch=False,
+                     driver_timeout=None):
+    check_driver_timeout(driver_timeout)
     expected = padded_layout(width, height)
     require(not os.path.lexists(directory), "capture requires a new directory")
     batch, initial, frame = inputs
@@ -23,7 +25,7 @@ def capture_and_seal(library, directory, width, height, inputs, driver, post_fet
     command = [driver, library, batch, directory, "--load", initial, "--start", "--capture-room", frame]
     if post_fetch:
         command.append("--post-fetch-snapshot")
-    subprocess.run(command, stdout=subprocess.DEVNULL, check=True)
+    run_driver(command, "capture", subprocess.DEVNULL, driver_timeout)
     return seal_room(library, directory, width, height, before=before)
 
 
@@ -65,15 +67,18 @@ def main():
     parser.add_argument("--capture", nargs=3, type=Path, metavar=("BATCH", "INITIAL", "FRAME"),
                         help="fingerprint inputs, run the reference driver and seal its recording")
     parser.add_argument("--driver", help="capture executable (default oni-reference-init)")
+    parser.add_argument("--driver-timeout", type=float, metavar="SECONDS",
+                        help="limit the capture driver (default unlimited)")
     parser.add_argument("--post-fetch-snapshot", action="store_true",
                         help="capture a second snapshot only at a known safe backend boundary")
     args = parser.parse_args()
     if args.capture:
         result = capture_and_seal(args.library, args.directory, args.width, args.height,
                                   args.capture, args.driver or "oni-reference-init",
-                                  args.post_fetch_snapshot)
+                                  args.post_fetch_snapshot, driver_timeout=args.driver_timeout)
     else:
-        require(args.driver is None and not args.post_fetch_snapshot, "driver options require --capture")
+        require(args.driver is None and args.driver_timeout is None and not args.post_fetch_snapshot,
+                "driver options require --capture")
         result = seal_room(args.library, args.directory, args.width, args.height)
     print(dump(result))
 

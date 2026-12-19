@@ -57,6 +57,51 @@ class FrameProbeTests(unittest.TestCase):
 
 
 class RoomVerificationTests(unittest.TestCase):
+    def test_driver_deadlines(self):
+        source = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            batch = source / "examples/allocate-4x4.onimsg"
+            grid, frame = root / "initial", root / "frame"
+            grid.write_bytes(struct.pack("<8sIIIiiB", b"SIMSAVE", 15, 6, 6, 0, 0, 0) + bytes(36 * 36))
+            body = struct.pack("<III", 3519640899, 0, 28) + bytes(28)
+            frame.write_bytes(b"ONIMSG01" + body + struct.pack("<I", zlib.crc32(body)))
+            # Use Python as a stand-in driver. Its first argument is the fixture script.
+            for stage in ("capture", "first", "repeat"):
+                fixture = root / f"{stage}.py"
+                fixture.write_text(f"""
+import json, os, sys, time
+from pathlib import Path
+directory = Path(sys.argv[2])
+directory.mkdir()
+(directory / "pid").write_text(str(os.getpid()))
+if directory.name == {stage!r}:
+    time.sleep(30)
+else:
+    (directory / "1.simsave").write_bytes(Path(__file__).with_name("initial").read_bytes())
+    (directory / "index.json").write_text(json.dumps([dict(publication=1, step=0, snapshot="1.simsave")]))
+""")
+                output = root / ("capture" if stage == "capture" else f"out-{stage}")
+                command = ([source / "seal_room.py", fixture, output, "4", "4", "--capture", batch, grid, frame]
+                           if stage == "capture" else [source / "reference_smoke.py", fixture, output])
+                result = subprocess.run([sys.executable, *command, "--driver", sys.executable,
+                                         "--driver-timeout", "1"], capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                detail = json.loads(result.stderr)["detail"]
+                self.assertIn(f"{stage} driver timed out", detail)
+                self.assertNotIn(str(root), detail)
+                directory = output if stage == "capture" else output / stage
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int((directory / "pid").read_text()), 0)
+                self.assertFalse((output / "session.json").exists())
+                if stage == "first":
+                    self.assertFalse((output / "repeat.log").exists())
+
+            for timeout in (0, -1, float("nan"), float("inf")):
+                with self.assertRaisesRegex(ValueError, "finite and positive"):
+                    run(fixture, root / "invalid", "unused", "unused", driver_timeout=timeout)
+            self.assertFalse((root / "invalid").exists())
+
     def test_replay_input_drift(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -424,7 +469,7 @@ class ReferenceInitTests(unittest.TestCase):
                     self.assertEqual((directory / path.name).read_bytes(), path.read_bytes())
                 self.assertFalse((directory / "session.json").exists())
                 self.assertEqual(finalize(directory)["format"], f"oni-room-v{version}")
-                report = room_cli(directory, f"native-replay-{version}", 0, *options)
+                report = room_cli(directory, f"native-replay-{version}", 0, "--driver-timeout", "30", *options)
                 for pair in ("recorded_vs_first", "recorded_vs_repeat", "comparison"):
                     self.assertEqual(report[pair], dict(status="equal", publications=version))
                 self.assertEqual(report["recorded_probe_vs_repeat"]["solid_events"]["status"], "equal")
@@ -435,7 +480,7 @@ class ReferenceInitTests(unittest.TestCase):
                 bound = root / f"bound-{version}"
                 result = subprocess.run([
                     sys.executable, source / "seal_room.py", lib, bound, "3", "2",
-                    "--capture", batch, initial, frame, "--driver", driver, *options], capture_output=True)
+                    "--capture", batch, initial, frame, "--driver", driver, "--driver-timeout", "30", *options], capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(result.stdout)["format"], f"oni-room-v{version}")
                 self.assertEqual((bound / "session.json").read_bytes(), (directory / "session.json").read_bytes())
