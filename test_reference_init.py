@@ -131,6 +131,36 @@ class RoomVerificationTests(unittest.TestCase):
             self.assertEqual((result["status"], result["run"], result["boundary"], result["check"]),
                              ("different", "first", "before", "library_sha256"))
 
+    def test_capture_rejects_bad_inputs_before_driver(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            library = root / "fixture"
+            library.write_bytes(b"synthetic")
+            paths = (root / "allocation", root / "initial", root / "frame")
+
+            def message(kind, payload):
+                body = struct.pack("<III", kind, 0, len(payload)) + payload
+                return b"ONIMSG01" + body + struct.pack("<I", zlib.crc32(body))
+
+            batch = message(1092408308, struct.pack("<iiBB", 3, 2, 1, 0))
+            grid = struct.pack("<8sIIIiiB", b"SIMSAVE", 15, 5, 4, -2, 3, 0) + bytes(20 * 36)
+            frame = message(3519640899, bytes(28))
+            for name, width, height, data in [
+                ("swapped", 2, 3, (batch, grid, frame)),
+                ("batch-crc", 3, 2, (batch[:-1] + bytes([batch[-1] ^ 1]), grid, frame)),
+                ("short-grid", 3, 2, (batch, grid[:-1], frame)),
+                ("frame-crc", 3, 2, (batch, grid, frame[:-1] + bytes([frame[-1] ^ 1]))),
+                ("partial-region", 3, 2, (batch, grid, message(3519640899, bytes(27)))),
+            ]:
+                with self.subTest(name=name):
+                    for path, raw in zip(paths, data):
+                        path.write_bytes(raw)
+                    with patch("seal_room.subprocess.run", side_effect=AssertionError("driver started")) as driver:
+                        with self.assertRaises(ValueError):
+                            capture_and_seal(library, root / name, width, height, paths, "unused")
+                    driver.assert_not_called()
+                    self.assertFalse((root / name).exists())
+
     def test_final_allocation_matches_room(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

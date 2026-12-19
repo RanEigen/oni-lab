@@ -161,7 +161,12 @@ def frame_grid_change(before, after, tool):
     return change
 
 
-def check_room(batch, initial, frame, baseline, staged, expected):
+def padded_layout(width, height):
+    require(width > 0 and height > 0, "expected positive interior dimensions")
+    return dict(width=width + 2, height=height + 2, bytes=29 + 36 * (width + 2) * (height + 2))
+
+
+def check_room_inputs(batch, initial, frame, expected):
     allocations, last = message_records(batch, 1092408308, 10)
     width, height = struct.unpack_from("<ii", last)
     require((width + 2, height + 2) == (expected["width"], expected["height"]),
@@ -170,10 +175,15 @@ def check_room(batch, initial, frame, baseline, staged, expected):
     layout, origin = grid_header(initial)
     require(layout == expected and layout["bytes"] <= 512 * 1024**2,
             "initial grid does not match padded room layout or exceeds size limit")
+    return allocations, regions, origin
+
+
+def check_room(batch, initial, frame, baseline, staged, expected):
+    allocations, regions, origin = check_room_inputs(batch, initial, frame, expected)
     for row in staged:
         snapshot = baseline / row["snapshot"]
         shape, start = grid_header(snapshot)
-        require(shape == layout, f"{snapshot.name}: inconsistent grid layout")
+        require(shape == expected, f"{snapshot.name}: inconsistent grid layout")
         require(start == origin, f"{snapshot.name}: inconsistent grid origin")
     probe_counts(baseline)
     events = solid_batches(baseline)
@@ -208,12 +218,9 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
     if allocation:
         source, width_arg, height_arg = allocation
         width, height = int(width_arg), int(height_arg)
-        require(width > 0 and height > 0, "expected positive room dimensions")
         case = "caller-allocation"
         provenance = "caller-supplied allocation"
-    padded_width, padded_height = width + 2, height + 2
-    expected = {"width": padded_width, "height": padded_height,
-                "bytes": 29 + 36 * padded_width * padded_height}
+    expected = padded_layout(width, height)
     require(not solid_events or probe_inputs, "--solid-events requires --probe INITIAL FRAME")
     require(recorded_probe is None or probe_inputs, "--recorded-probe requires --probe INITIAL FRAME")
     require(not post_fetch or recorded_session is not None, "post-fetch snapshot requires --recorded-session")

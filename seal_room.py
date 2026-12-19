@@ -7,14 +7,16 @@ import sys
 from tempfile import NamedTemporaryFile
 
 from oni_lab import digest, dump, require
-from reference_smoke import ROOM_INPUTS, check_room, room_entries, session_manifest
+from reference_smoke import (ROOM_INPUTS, check_room, check_room_inputs, padded_layout,
+                             room_entries, session_manifest)
 
 
 def capture_and_seal(library, directory, width, height, inputs, driver, post_fetch=False):
-    require(width > 0 and height > 0, "expected positive interior dimensions")
+    expected = padded_layout(width, height)
     require(not os.path.lexists(directory), "capture requires a new directory")
-    library = library.resolve(strict=True)
     batch, initial, frame = inputs
+    check_room_inputs(batch, initial, frame, expected)
+    library = library.resolve(strict=True)
     before = dict(library_sha256=digest(library), batch_sha256=digest(batch),
                   initial_sha256=digest(initial), frame_sha256=digest(frame),
                   format="oni-room-v2" if post_fetch else "oni-room-v1")
@@ -26,14 +28,13 @@ def capture_and_seal(library, directory, width, height, inputs, driver, post_fet
 
 
 def seal_room(library, directory, width, height, *, before=None):
-    require(width > 0 and height > 0, "expected positive interior dimensions")
+    expected = padded_layout(width, height)
     target = directory / "session.json"
     require(not target.exists(), "session.json already exists")
 
     entries = room_entries(directory)
     snapshots = [directory / row["snapshot"] for row in entries]
     batch, initial, frame, counts, events = (directory / name for name in ROOM_INPUTS)
-    expected = dict(width=width + 2, height=height + 2, bytes=29 + 36 * (width + 2) * (height + 2))
     summary = check_room(batch, initial, frame, directory, entries, expected)
     manifest = session_manifest(library, batch, initial, frame, snapshots[0], counts, events,
                                 post_fetch=snapshots[1] if len(entries) == 2 else None)
