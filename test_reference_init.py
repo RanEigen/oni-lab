@@ -95,6 +95,25 @@ class RoomVerificationTests(unittest.TestCase):
                         self.assertEqual((output / "repeat.log").exists(), phase == "repeat")
 
 
+    def test_short_replay_grid_is_invalid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            library = root / "fixture"
+            library.write_bytes(b"synthetic")
+
+            def truncated(args, **kwargs):
+                directory = args[3]
+                directory.mkdir()
+                (directory / "1.simsave").write_bytes(
+                    struct.pack("<8sIIIiiB", b"SIMSAVE", 15, 6, 6, 0, 0, 0) + bytes(36 * 36 - 1))
+                (directory / "index.json").write_text(json.dumps([
+                    dict(publication=1, step=0, snapshot="1.simsave")]))
+
+            with patch("reference_smoke.subprocess.run", side_effect=truncated) as driver:
+                with self.assertRaisesRegex(ValueError, "invalid replay grid"):
+                    run(library, root / "out", "driver", "save")
+            driver.assert_called_once()
+
     def test_library_changed_before_launch(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -238,6 +257,39 @@ class ReferenceInitTests(unittest.TestCase):
                     if events:
                         self.assertEqual(result["frame_probe"]["fetch"], 2)
                         self.assertEqual(result["solid_events"]["fetch"], 1)
+
+            # Valid 5x4 snapshots in a 4x4 experiment must not hide probe differences.
+            for resized in (("first",), ("repeat",), ("first", "repeat")):
+                with self.subTest(resized=resized):
+                    output = root / ("resized-" + "-".join(resized))
+
+                    def resize_driver(args, **kwargs):
+                        if args[0] != "synthetic-driver":
+                            return real_run(args, **kwargs)
+                        directory = args[3]
+                        publish(directory, False, directory.name in resized)
+                        if directory.name in resized:
+                            block = struct.pack("<8sIIIiiB", b"SIMSAVE", 15, 5, 4, 0, 0, 0) + bytes(20 * 36)
+                            (directory / "2.simsave").write_bytes(block)
+                        return subprocess.CompletedProcess(args, 0)
+
+                    with patch("reference_smoke.subprocess.run", side_effect=resize_driver):
+                        result = run(library, output, "synthetic-driver", os.environ["ONI_SAVE"],
+                                     probe_inputs=(initial, frame), solid_events=True,
+                                     allocation=(batch, 2, 2), recorded_index=recorded / "index.json",
+                                     recorded_probe=recorded, recorded_session=recorded / "session.json",
+                                     post_fetch=True, require_interior_change=True)
+                    self.assertEqual(result["status"], "different")
+                    self.assertEqual((result["run"], result["publication"]), (resized[0], 2))
+                    self.assertIn("comparison", result)
+                    self.assertEqual(result["comparison"]["status"], "equal" if len(resized) == 2 else "different")
+                    self.assertEqual([row["run"] for row in result["layout_mismatches"]], list(resized))
+                    for name in resized:
+                        self.assertEqual(result["frame_grid_changes"][name]["status"], "unaligned")
+                        self.assertEqual(result[f"recorded_vs_{name}"]["publication"], 2)
+                        probes = result[f"recorded_probe_vs_{name}"]
+                        self.assertEqual(probes["frame_probe"]["fetch"], 2)
+                        self.assertEqual(probes["solid_events"]["fetch"], 1)
 
             # A later run must not erase evidence of an earlier discrepancy.
             for side in ("recorded", "first"):

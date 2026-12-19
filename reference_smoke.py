@@ -312,6 +312,7 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
                             expected=report[key], actual=current)
         return None
 
+    layout_mismatches = []
     pairs = {}
     if post_fetch:
         pairs["recorded"] = [baseline / row["snapshot"] for row in staged]
@@ -330,8 +331,12 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
             path = directory / row["snapshot"]
             layout, _ = grid_header(path)
             if layout != expected:
-                return dict(report, status="different", run=name, publication=row["publication"],
-                            expected=expected, actual=layout)
+                width_out, height_out = layout["width"], layout["height"]
+                require(width_out and height_out and
+                        layout["bytes"] == 29 + 36 * width_out * height_out <= 512 * 1024**2,
+                        f"{name}: invalid replay grid at publication {row['publication']}")
+                layout_mismatches.append(dict(run=name, publication=row["publication"], step=row["step"],
+                                              expected=expected, actual=layout))
         if post_fetch:
             pairs[name] = [directory / row["snapshot"] for row in entries]
         if name == "first":
@@ -349,7 +354,12 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
         if current != original:
             return dict(status="different", check="observation_sha256", source=path.parent.name,
                         file=path.name, expected=original, actual=current)
-    report.update(layout=layout, status="equal")
+    if layout_mismatches:
+        # Retain the first mismatch for existing consumers, even when both
+        # replays agree with one another on the same unexpected dimensions.
+        report.update(status="different", layout_mismatches=layout_mismatches, **layout_mismatches[0])
+    else:
+        report.update(layout=expected, status="equal")
 
     # Keep the original top-level fields for first vs repeat. A grid mismatch
     # must not hide independent counter or event differences in any pair.
