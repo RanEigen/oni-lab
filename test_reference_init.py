@@ -57,6 +57,50 @@ class FrameProbeTests(unittest.TestCase):
 
 
 class RoomVerificationTests(unittest.TestCase):
+    def test_private_driver_failures(self):
+        source = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = root / "private-fixture.py"
+            fixture.write_text("""
+import os, signal, sys
+print("private-marker", sys.argv, file=sys.stderr, flush=True)
+if "--capture-room" in sys.argv:
+    os.kill(os.getpid(), signal.SIGTERM)
+sys.exit(17)
+""")
+            grid, frame = root / "initial", root / "frame"
+            grid.write_bytes(struct.pack("<8sIIIiiB", b"SIMSAVE", 15, 6, 6, 0, 0, 0) + bytes(36 * 36))
+            body = struct.pack("<III", 3519640899, 0, 28) + bytes(28)
+            frame.write_bytes(b"ONIMSG01" + body + struct.pack("<I", zlib.crc32(body)))
+
+            def failure(script, name, *options, driver=sys.executable):
+                result = subprocess.run([sys.executable, source / script, fixture, root / name,
+                                         "--driver", driver, *options], capture_output=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, b"")
+                self.assertNotIn(str(root).encode(), result.stderr)
+                self.assertNotIn(b"private-marker", result.stderr)
+                return json.loads(result.stderr)["detail"]
+
+            replay = "reference_smoke.py"
+            self.assertEqual(failure(replay, "out"), "first driver exited with code 17")
+            self.assertFalse((root / "out/repeat.log").exists())
+            self.assertIn("first driver failed to start", failure(replay, "missing", driver=root / "absent"))
+            options = ("4", "4", "--capture", source / "examples/allocate-4x4.onimsg", grid, frame)
+            log = root / "capture.log"
+            for extra in ((), ("--capture-log", log)):
+                self.assertEqual(failure("seal_room.py", "capture", *options, *extra),
+                                 "capture driver terminated by signal 15")
+            self.assertFalse((root / "capture/session.json").exists())
+            for path in (log, root / "out/first.log"):
+                self.assertIn(b"private-marker", path.read_bytes())
+                self.assertEqual(path.stat().st_mode & 0o077, 0)
+            saved = log.read_bytes()
+            self.assertIn("cannot create driver log", failure("seal_room.py", "capture", *options,
+                                                              "--capture-log", log))
+            self.assertEqual(log.read_bytes(), saved)
+
     def test_driver_deadlines(self):
         source = Path(__file__).resolve().parent
         with tempfile.TemporaryDirectory() as tmp:
@@ -76,6 +120,7 @@ directory = Path(sys.argv[2])
 directory.mkdir()
 (directory / "pid").write_text(str(os.getpid()))
 if directory.name == {stage!r}:
+    print(directory, file=sys.stderr, flush=True)
     time.sleep(30)
 else:
     (directory / "1.simsave").write_bytes(Path(__file__).with_name("initial").read_bytes())

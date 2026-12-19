@@ -12,7 +12,7 @@ from reference_smoke import (ROOM_INPUTS, check_driver_timeout, check_room, chec
 
 
 def capture_and_seal(library, directory, width, height, inputs, driver, post_fetch=False,
-                     driver_timeout=None):
+                     driver_timeout=None, capture_log=None):
     check_driver_timeout(driver_timeout)
     expected = padded_layout(width, height)
     require(not os.path.lexists(directory), "capture requires a new directory")
@@ -25,7 +25,9 @@ def capture_and_seal(library, directory, width, height, inputs, driver, post_fet
     command = [driver, library, batch, directory, "--load", initial, "--start", "--capture-room", frame]
     if post_fetch:
         command.append("--post-fetch-snapshot")
-    run_driver(command, "capture", subprocess.DEVNULL, driver_timeout)
+    if capture_log is not None:
+        require(capture_log.resolve() != directory.resolve(), "capture log must differ from output directory")
+    run_driver(command, "capture", capture_log, driver_timeout)
     return seal_room(library, directory, width, height, before=before)
 
 
@@ -67,6 +69,7 @@ def main():
     parser.add_argument("--capture", nargs=3, type=Path, metavar=("BATCH", "INITIAL", "FRAME"),
                         help="fingerprint inputs, run the reference driver and seal its recording")
     parser.add_argument("--driver", help="capture executable (default oni-reference-init)")
+    parser.add_argument("--capture-log", type=Path, help="save private native output to a new file")
     parser.add_argument("--driver-timeout", type=float, metavar="SECONDS",
                         help="limit the capture driver (default unlimited)")
     parser.add_argument("--post-fetch-snapshot", action="store_true",
@@ -75,9 +78,11 @@ def main():
     if args.capture:
         result = capture_and_seal(args.library, args.directory, args.width, args.height,
                                   args.capture, args.driver or "oni-reference-init",
-                                  args.post_fetch_snapshot, driver_timeout=args.driver_timeout)
+                                  args.post_fetch_snapshot, driver_timeout=args.driver_timeout,
+                                  capture_log=args.capture_log)
     else:
-        require(args.driver is None and args.driver_timeout is None and not args.post_fetch_snapshot,
+        require(args.driver is None and args.driver_timeout is None and not args.post_fetch_snapshot
+                and args.capture_log is None,
                 "driver options require --capture")
         result = seal_room(args.library, args.directory, args.width, args.height)
     print(dump(result))

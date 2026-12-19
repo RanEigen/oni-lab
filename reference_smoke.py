@@ -2,6 +2,8 @@
 import argparse
 import json
 import math
+import os
+from contextlib import nullcontext
 from itertools import zip_longest
 import re
 import shutil
@@ -197,12 +199,28 @@ def check_driver_timeout(seconds):
             "--driver-timeout must be finite and positive")
 
 
-def run_driver(command, stage, stdout, timeout):
+def driver_log(path):
+    if path is None:
+        return nullcontext(subprocess.DEVNULL)
     try:
-        subprocess.run(command, stdout=stdout, check=True, timeout=timeout)
-    except subprocess.TimeoutExpired as error:
-        # Omit command arguments (private library and recording paths).
-        raise ValueError(f"{stage} driver timed out after {timeout:g} seconds") from error
+        return open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600))
+    except OSError as error:
+        raise ValueError(f"cannot create driver log (errno {error.errno})") from None
+
+
+def run_driver(command, stage, log_path, timeout):
+    # Neither native diagnostics nor the command line belong in the JSON summary.
+    with driver_log(log_path) as log:
+        try:
+            subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise ValueError(f"{stage} driver timed out after {timeout:g} seconds") from None
+        except subprocess.CalledProcessError as error:
+            code = error.returncode
+            reason = f"terminated by signal {-code}" if code < 0 else f"exited with code {code}"
+            raise ValueError(f"{stage} driver {reason}") from None
+        except OSError as error:
+            raise ValueError(f"{stage} driver failed to start (errno {error.errno})") from None
 
 
 def run(library, output, driver, save_tool, probe_inputs=None, solid_events=False, allocation=None,
@@ -344,8 +362,7 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
         if difference := input_difference(name, "before"):
             return difference
         directory = output / name
-        with (output / f"{name}.log").open("w") as log:
-            run_driver([driver, library, batch, directory, *extra], name, log, driver_timeout)
+        run_driver([driver, library, batch, directory, *extra], name, output / f"{name}.log", driver_timeout)
         if difference := input_difference(name, "after"):
             return difference
         index = directory / "index.json"
