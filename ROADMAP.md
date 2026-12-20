@@ -585,3 +585,13 @@ seal_room.py --capture 与 reference_smoke.py 启动的原生驱动若无法启�
 回放驱动在 first 和 repeat 各自的目录内按发布序号写入 1.simsave、2.simsave。索引、快照及启用的帧计数和事件文件必须是独立的普通文件。目录符号链接、文件符号链接、多重硬链接和偏离约定的快照名均按无效输出处理。第二次运行结束后也复查暂存基准和第一次输出，避免同内容的链接替换逃过摘要校验。
 
 合成驱动覆盖八种复用或替换情形。独立文件可以含有完全相同的数据。文件检查无法证明驱动内部确实执行了模拟。
+
+### M2：一次命令完成录制、封存和两次自回放
+
+```sh
+python3 seal_room.py LIB CAPTURE 3 2 --capture BATCH INITIAL FRAME --replay-output REPLAY --require-processed
+```
+
+CAPTURE 和 REPLAY 使用两个独立的新目录。录制成功封存后，从 CAPTURE 重新读取清单和输入，沿用同一个库、驱动及每次调用的超时。可用 --save-tool 指定 oni-save。仅在后端已确认可安全读取第二次快照时追加 --post-fetch-snapshot 和 --require-interior-change。
+
+合并报告中 capture 记录封存结果，replay 保留三组比较。退出码 0 表示通过，1 表示差异，2 表示运行或输入错误，3 表示观测一致但未满足指定的活动条件。回放失败时保留已封存的录制，可用 reference_smoke.py 的 --room 单独重试。不传 --replay-output 时仍仅封存。合成后端覆盖单快照通过和双快照仅边界变化的情况。

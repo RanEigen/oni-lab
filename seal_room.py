@@ -8,7 +8,8 @@ from tempfile import NamedTemporaryFile
 
 from oni_lab import digest, dump, require
 from reference_smoke import (ROOM_INPUTS, check_driver_timeout, check_room, check_room_inputs,
-                             library_difference, padded_layout, room_entries, run_driver, session_manifest)
+                             library_difference, padded_layout, room_entries, run as replay_room,
+                             run_driver, session_manifest)
 
 
 def capture_and_seal(library, directory, width, height, inputs, driver, post_fetch=False,
@@ -76,29 +77,60 @@ def main():
     parser.add_argument("--driver", help="capture executable (default oni-reference-init)")
     parser.add_argument("--capture-log", type=Path, help="save private native output to a new file")
     parser.add_argument("--driver-timeout", type=float, metavar="SECONDS",
-                        help="limit the capture driver (default unlimited)")
+                        help="limit each driver invocation (default unlimited)")
     parser.add_argument("--post-fetch-snapshot", action="store_true",
                         help="capture a second snapshot only at a known safe backend boundary")
+    parser.add_argument("--replay-output", type=Path, metavar="NEW",
+                        help="after capture and sealing, replay twice into a separate new directory")
+    parser.add_argument("--save-tool", help="snapshot comparator for replay (default oni-save)")
+    parser.add_argument("--require-processed", action="store_true",
+                        help="require a positive processed-frame count in every run")
+    parser.add_argument("--require-interior-change", action="store_true",
+                        help="require interior changes in each double snapshot")
     args = parser.parse_args()
+    if args.replay_output is not None:
+        require(args.capture, "--replay-output requires --capture")
+        require(not args.require_interior_change or args.post_fetch_snapshot,
+                "--require-interior-change requires --post-fetch-snapshot")
+        output = args.replay_output.resolve()
+        capture = args.directory.resolve()
+        require(not os.path.lexists(args.replay_output) and args.replay_output.parent.is_dir(),
+                "replay requires a new directory under an existing parent")
+        require(output != capture and output not in capture.parents and capture not in output.parents,
+                "capture and replay directories must be separate")
+        require(args.capture_log is None or args.capture_log.resolve() != output,
+                "capture log must differ from replay output")
+    else:
+        require(args.save_tool is None and not args.require_processed and not args.require_interior_change,
+                "replay options require --replay-output")
     if args.capture:
-        result = capture_and_seal(args.library, args.directory, args.width, args.height,
-                                  args.capture, args.driver or "oni-reference-init",
+        library = args.library.resolve(strict=True)
+        driver = args.driver or "oni-reference-init"
+        result = capture_and_seal(library, args.directory, args.width, args.height,
+                                  args.capture, driver,
                                   args.post_fetch_snapshot, driver_timeout=args.driver_timeout,
                                   capture_log=args.capture_log,
                                   expected_library_sha256=args.expected_library_sha256)
+        if args.replay_output is not None and result["status"] == "sealed":
+            replay = replay_room(library, args.replay_output, driver, args.save_tool or "oni-save",
+                                 room=(args.directory, args.width, args.height),
+                                 recorded_library_sha256=args.expected_library_sha256,
+                                 post_fetch=args.post_fetch_snapshot, driver_timeout=args.driver_timeout,
+                                 require_processed=args.require_processed,
+                                 require_interior_change=args.require_interior_change)
+            result = dict(status=replay["status"], capture=result, replay=replay)
     else:
         require(args.driver is None and args.driver_timeout is None and not args.post_fetch_snapshot
                 and args.capture_log is None and args.expected_library_sha256 is None,
                 "driver options require --capture")
         result = seal_room(args.library, args.directory, args.width, args.height)
     print(dump(result))
-    if result["status"] == "different":
-        sys.exit(1)
+    return {"sealed": 0, "equal": 0, "different": 1, "inconclusive": 3}[result["status"]]
 
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         print(dump(dict(status="error", detail=str(error))), file=sys.stderr)
         sys.exit(2)

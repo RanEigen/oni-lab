@@ -593,6 +593,39 @@ class ReferenceInitTests(unittest.TestCase):
                 self.assertEqual(room_cli(bound, f"bound-check-{version}", 0, "--verify-only")["status"],
                                  "verified")
 
+                combined = root / f"combined-{version}"
+                replay = root / f"replay-{version}"
+                strict = ["--require-interior-change"] if version == 2 else []
+                result = subprocess.run([
+                    sys.executable, source / "seal_room.py", lib, combined, "3", "2",
+                    "--capture", batch, initial, frame, "--driver", driver, "--driver-timeout", "30",
+                    "--expected-library-sha256", fingerprint.upper(), "--replay-output", replay,
+                    "--save-tool", os.environ["ONI_SAVE"], "--require-processed", *options, *strict],
+                    capture_output=True)
+                self.assertEqual(result.returncode, 3 if strict else 0, result.stderr)
+                summary = json.loads(result.stdout)
+                self.assertEqual(summary["capture"]["status"], "sealed")
+                self.assertEqual(summary["status"], "inconclusive" if strict else "equal")
+                if strict:
+                    self.assertEqual(summary["replay"]["check"], "no_interior_change")
+                for pair in ("recorded_vs_first", "recorded_vs_repeat", "comparison"):
+                    self.assertEqual(summary["replay"][pair], report[pair])
+                self.assertEqual((combined / "session.json").read_bytes(), (bound / "session.json").read_bytes())
+
+            blocked = root / "blocked"
+            destination = root / "unused-output"
+            for options in (["--replay-output", capture], ["--replay-output", blocked],
+                            ["--replay-output", destination, "--capture-log", destination],
+                            ["--replay-output", destination, "--require-interior-change"],
+                            ["--require-processed"], ["--save-tool", "unused"]):
+                with self.subTest(options=options):
+                    result = subprocess.run([
+                        sys.executable, source / "seal_room.py", lib, blocked, "3", "2",
+                        "--capture", batch, initial, frame, "--driver", driver, *options], capture_output=True)
+                    self.assertEqual(result.returncode, 2, result.stdout)
+                    self.assertFalse(blocked.exists())
+                    self.assertFalse(destination.exists())
+
             # Replace the library after the native process exits, or alter a valid grid byte.
             real_run = subprocess.run
             for field in ("library_sha256", "initial_sha256", "format"):
