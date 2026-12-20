@@ -1,6 +1,7 @@
 // Replay one recorded AllocateCells batch using the supplied Rust ABI profile.
-#include "allocate_batch.hpp"
+#include "room_calls.hpp"
 #include "game_frame.hpp"
+#include "frame_probe.hpp"
 #include "simsave.hpp"
 #include <algorithm>
 #include <array>
@@ -8,13 +9,31 @@
 #include <optional>
 #include "snapshot_recorder.hpp"
 #include <dlfcn.h>
+#include <link.h>
 #include <iostream>
 #include <memory>
+
+// dlsym(handle, ...) also searches dependencies. The recorded fingerprint
+// covers the selected object only, so require its own entry points.
+bool owns_export(void* library, void* address) {
+    link_map* selected = nullptr;
+    if (dlinfo(library, RTLD_DI_LINKMAP, &selected) != 0 || !selected) return false;
+    Dl_info info{};
+#ifdef __GLIBC__
+    void* owner = nullptr;
+    return dladdr1(address, &info, &owner, RTLD_DL_LINKMAP) != 0 && owner == selected;
+#else
+    return dladdr(address, &info) != 0 && info.dli_fname && selected->l_name &&
+           std::filesystem::equivalent(info.dli_fname, selected->l_name);
+#endif
+}
 
 template<class Function>
 Function symbol(void* library, const char* name) {
     auto address = dlsym(library, name);
     if (!address) throw std::runtime_error(std::string("missing reference export: ") + name);
+    if (!owns_export(library, address))
+        throw std::runtime_error(std::string("foreign reference export: ") + name);
     return reinterpret_cast<Function>(address);
 }
 
@@ -40,73 +59,38 @@ oni::capture::Bytes frame_regions(const char* path) {
     return std::move(message.body);
 }
 
-// x86_64 Rust reference profile: GameDataUpdate is packed to 4 bytes.
-using SolidInfo = std::array<std::int32_t, 2>;
-using SolidFetches = std::array<std::vector<SolidInfo>, 2>;
-
-void copy_solid_events(const void* update, std::vector<SolidInfo>& events) {
-    static_assert(sizeof(void*) == 8 && sizeof(SolidInfo) == 8);
-    const auto* header = static_cast<const unsigned char*>(update);
-    std::int32_t count;
-    const void* records;
-    std::memcpy(&count, header + 100, sizeof(count));
-    std::memcpy(&records, header + 104, sizeof(records));
-    if (count < 0 || static_cast<std::size_t>(count) > oni::capture::max_payload / sizeof(SolidInfo))
-        throw std::runtime_error("invalid solid event count");
-    if (count && !records) throw std::runtime_error("missing solid events");
-    events.resize(count);
-    if (count) std::memcpy(events.data(), records, events.size() * sizeof(SolidInfo));
-}
-
-void write_solid_events(const std::filesystem::path& directory, const SolidFetches& fetches) {
-    std::ofstream out;
-    out.exceptions(std::ios::failbit | std::ios::badbit);
-    out.open(directory / "solid-events.json");
-    out << "[";
-    for (std::size_t i = 0; i < fetches.size(); ++i) {
-        out << (i ? ",[" : "[");
-        for (std::size_t j = 0; j < fetches[i].size(); ++j) {
-            const auto [cell, solid] = fetches[i][j];
-            out << (j ? ",{" : "{") << "\"cell_idx\":" << cell << ",\"solid\":" << solid << "}";
-        }
-        out << "]";
-    }
-    out << "]\n";
-    out.close();
-}
-
-// Copy each counter before the next fetch can reuse the same backing object.
-std::array<std::int32_t, 2> probe_frame(HandleMessage handle, oni::capture::Bytes& regions,
-                                       SolidFetches* events) {
+void probe_frame(HandleMessage handle, oni::capture::Bytes& regions,
+                 oni::reference::FrameProbeRecorder& recorder) {
     constexpr int prepare = 1078620451;
     handle(std::bit_cast<std::int32_t>(new_frame_id), static_cast<int>(regions.size()),
            reinterpret_cast<signed char*>(regions.data()));
-
-    std::array<std::int32_t, 2> counts{};
-    for (std::size_t i = 0; i < counts.size(); ++i) {
-        auto& count = counts[i];
-        auto* update = handle(prepare, 0, nullptr);
-        if (!update) throw std::runtime_error("reference PrepareGameData returned null");
-        std::memcpy(&count, update, sizeof(count));
-        if (count < 0) throw std::runtime_error("negative processed frame count");
-        if (events) copy_solid_events(update, (*events)[i]);
-    }
-    return counts;
+    // The native API returns no length. These are reference ABI assumptions.
+    for (int i = 0; i < 2; ++i)
+        recorder.record_update(handle(prepare, 0, nullptr), recorder.required_prefix());
 }
+
+struct Session {
+    void (*shutdown)();
+    ~Session() { shutdown(); }
+};
 
 int main(int argc, char** argv) try {
     using namespace oni::reference;
     const auto mode = argc >= 8 ? std::string_view(argv[7]) : std::string_view{};
-    const bool solid = mode == "--probe-solid-events";
-    const bool probe = (argc == 8 || argc == 9) && (mode == "--probe-frame" || solid);
+    const bool capture_room = mode == "--capture-room" &&
+        (argc == 9 || (argc == 10 && std::string_view(argv[9]) == "--post-fetch-snapshot"));
+    const bool post_fetch = argc == 9 && mode == "--probe-solid-snapshot";
+    const bool solid = post_fetch || mode == "--probe-solid-events";
+    const bool probe = capture_room ||
+        ((argc == 8 || argc == 9) && (mode == "--probe-frame" || solid));
     const bool start = (argc == 7 || probe) && std::string_view(argv[6]) == "--start";
     const bool load = (argc == 6 || start) && std::string_view(argv[4]) == "--load";
     if (argc != 4 && !load)
-        throw std::runtime_error("usage: oni-reference-init LIBRARY BATCH NEW_DIRECTORY [--load INITIAL.simsave [--start [--probe-frame|--probe-solid-events [FRAME.onimsg]]]]");
+        throw std::runtime_error("usage: oni-reference-init LIBRARY BATCH NEW_DIRECTORY [--load INITIAL.simsave [--start [--probe-frame|--probe-solid-events [FRAME.onimsg]|--probe-solid-snapshot FRAME.onimsg|--capture-room FRAME.onimsg [--post-fetch-snapshot]]]]");
     std::optional<oni::simsave::Save> initial;
     if (load) initial = oni::simsave::read_initial_grid(argv[5]);
     oni::capture::Bytes regions;
-    if (probe) regions = frame_regions(argc == 9 ? argv[8] : nullptr);
+    if (probe) regions = frame_regions(argc >= 9 ? argv[8] : nullptr);
     std::ifstream input(argv[2], std::ios::binary);
     if (!input) throw std::runtime_error("cannot open allocation batch");
     auto path = std::filesystem::absolute(argv[1]);
@@ -122,15 +106,36 @@ int main(int argc, char** argv) try {
     replay_allocate_batch(input, [&](int id, int stride, int count, signed char* bytes) {
         if (input.peek() != std::char_traits<char>::eof() || input.bad())
             throw std::runtime_error("expected exactly one allocation batch");
-        std::optional<std::array<std::int32_t, 2>> counts;
-        SolidFetches events;
+        if (capture_room) {
+            RoomCalls::Payload batch(reinterpret_cast<std::uint8_t*>(bytes),
+                                     static_cast<std::size_t>(count) * stride);
+            const auto last = batch.last(allocate_stride);
+            if (initial->width <= 2 || initial->height <= 2 ||
+                oni::simsave::little(last, 0) != initial->width - 2 ||
+                oni::simsave::little(last, 4) != initial->height - 2)
+                throw std::runtime_error("final AllocateCells dimensions disagree with initial grid");
+
+            RoomCalls room(argv[3], handle, handle_message);
+            std::array<std::uint8_t, 4> payload{};
+            {
+                initialize(nullptr);
+                Session session{shutdown};
+                room.messages(id, stride, count, batch);
+                room.message(std::bit_cast<int>(3622429126u), initial->body);
+                room.snapshot(begin, end);
+                room.message(std::bit_cast<int>(3363520610u), payload);
+                room.message(std::bit_cast<int>(new_frame_id), regions);
+                for (int i = 0; i < 2; ++i) room.message(1078620451, {});
+                if (argc == 10) room.post_fetch_snapshot(begin, end);
+            }
+            room.finish();
+            return;
+        }
+        FrameProbeRecorder observations(solid);
         SnapshotRecorder recorder(argv[3]);
         {
             initialize(nullptr);
-            struct Session {
-                void (*shutdown)();
-                ~Session() { shutdown(); }
-            } session{shutdown};
+            Session session{shutdown};
             if (!handle(id, stride, count, bytes))
                 throw std::runtime_error("reference allocation returned null");
             int origin_x = 0, origin_y = 0;
@@ -150,18 +155,11 @@ int main(int argc, char** argv) try {
                 std::array<signed char, 4> payload{};
                 if (!handle_message(start_id, payload.size(), payload.data()))
                     throw std::runtime_error("reference Start returned null");
-                if (probe) counts = probe_frame(handle_message, regions, solid ? &events : nullptr);
+                if (probe) probe_frame(handle_message, regions, observations);
+                if (post_fetch) recorder.publish(1, begin, end, origin_x, origin_y);
             }
         }
-        if (counts) {
-            std::ofstream report;
-            report.exceptions(std::ios::failbit | std::ios::badbit);
-            report.open(std::filesystem::path(argv[3]) / "frame-probe.json");
-            report << "{\"submitted_frames\":1,\"num_frames_processed\":["
-                   << counts->front() << ',' << counts->back() << "]}\n";
-            report.close();
-        }
-        if (solid) write_solid_events(argv[3], events);
+        if (probe) observations.write(argv[3]);
         recorder.finish();
     });
     return 0;

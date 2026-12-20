@@ -100,6 +100,27 @@ class NativeTests(unittest.TestCase):
                 self.assertEqual(compare(damaged).returncode, 2)
             self.assertEqual(compare(candidate[:-1]).returncode, 2)
 
+    def test_grid_perimeter_and_interior(self):
+        with tempfile.TemporaryDirectory() as temp:
+            a, b = (Path(temp) / name for name in ("before", "after"))
+            for w, h in ((1, 1), (1, 5), (5, 2), (3, 3), (5, 4), (4, 5)):
+                with self.subTest(w=w, h=h):
+                    cells = w * h
+                    block = bytearray(b"SIMSAVE\0" + words(15, w, h, 0, 0) + bytes(1 + 36*cells))
+                    a.write_bytes(block)
+                    # Two fields per cell must not double-count a changed cell.
+                    for i in range(cells):
+                        block[29 + 16*i] = 1
+                        block[29 + 24*cells + 12*i + 8] = 1
+                    b.write_bytes(block)
+                    result = subprocess.run([os.environ["ONI_SAVE"], "grid-diff", a, b], capture_output=True)
+                    self.assertEqual(result.returncode, 1)
+                    grid = json.loads(result.stdout)
+                    n = max(w - 2, 0) * max(h - 2, 0)
+                    self.assertEqual(grid["interior"], dict(cells=n, affected_cells=n,
+                                     first_padded_cell=dict(x=1, y=1) if n else None))
+                    self.assertEqual(grid["perimeter"], dict(cells=cells-n, affected_cells=cells-n))
+
     def test_raw_snapshot_diff(self):
         with tempfile.TemporaryDirectory() as temp:
             a, b = (Path(temp) / name for name in ("recorded", "replayed"))
@@ -121,11 +142,20 @@ class NativeTests(unittest.TestCase):
                 report = json.loads(result.stdout)
                 self.assertEqual((report["offset"], report["expected_byte"], report["actual_byte"]),
                                  (offset, block[offset], candidate[offset]))
-                if offset > 28:
+                grid = report["grid"]
+                if offset == 20:
+                    self.assertEqual(grid, {"status": "unaligned", "reason": "origin"})
+                elif offset == 28:
+                    self.assertEqual((grid["status"], grid["affected_cells"], grid["padded_bounds"]),
+                                     ("equal", 0, None))
+                else:
+                    self.assertEqual(grid["padded_bounds"], dict(min_x=2, min_y=1, max_x=2, max_y=1))
                     self.assertEqual((report["padded_x"], report["padded_y"], report["field"]),
                                      (2, 1, "wall_temperature"))
             smaller = b"SIMSAVE\0" + words(15, 2, 2, 0xffffffff, 7) + bytes(1 + 36*4)
-            self.assertEqual(json.loads(compare(smaller).stdout)["offset"], 12)
+            resized = json.loads(compare(smaller).stdout)
+            self.assertEqual(resized["offset"], 12)
+            self.assertEqual(resized["grid"], {"status": "unaligned", "reason": "dimensions"})
             self.assertEqual(compare(block[:-1]).returncode, 2)
 
     def test_snapshot_sequence_cli(self):

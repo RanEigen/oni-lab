@@ -9,13 +9,13 @@
 namespace {
 int width, height;
 unsigned marker;
-bool queued;
+bool queued, heat_interior;
 int fetches;
 unsigned char update[112];
 std::int32_t records[4];
 bool active, loaded, released;
 std::thread worker;
-std::vector<signed char> block;
+std::vector<signed char> block, state;
 }
 extern "C" {
 void SIM_Initialize(void (*)(int, void**)) { active = true; }
@@ -44,6 +44,10 @@ void* SIM_HandleMessage(int id, int size, signed char* data) {
     if (std::uint32_t(id) == 3519640899u) {
         unsigned char expected[28]{0xcd, 0xcc, 0x4c, 0x3e};
         queued = worker.joinable() && size == 28 && !std::memcmp(data, expected, 28);
+        // Synthetic contrast to the 0.2 s perimeter-only case.
+        unsigned char quarter[28]{0, 0, 0x80, 0x3e};
+        heat_interior = worker.joinable() && size == 28 && !std::memcmp(data, quarter, 28);
+        queued = queued || heat_interior;
         if (worker.joinable() && size == 56) {
             std::string line = "regions=";
             constexpr char digits[] = "0123456789abcdef";
@@ -59,7 +63,11 @@ void* SIM_HandleMessage(int id, int size, signed char* data) {
     }
     if (id == 1078620451) {
         if (!queued || size || data) return nullptr;
+#ifdef TEST_ZERO_PROCESSED
+        std::memset(update, 0, 4);
+#else
         std::memcpy(update, &fetches, 4);
+#endif
         std::int32_t count = fetches ? 1 : 2;
         records[0] = fetches ? 9 : 7;
         records[1] = fetches ? 1 : 0;
@@ -85,11 +93,21 @@ void* SIM_HandleMessage(int id, int size, signed char* data) {
         size != 29 + 36 * width * height || data[12] != width || data[16] != height)
         return nullptr;
     block.assign(data, data + size);
+    state = block;
     loaded = true;
     return &marker;
 }
 signed char* SIM_BeginSave(int* size, int x, int y) {
     if (!active || !width) return nullptr;
+    if (worker.joinable()) {
+        if (fetches != 2 || !released || state.size() <= 29) return nullptr;
+        block = state;
+        block[29] = 42;
+        if (heat_interior && width > 2 && height > 2) {
+            const float temperature = 301.0f;
+            std::memcpy(block.data() + 29 + 16 * (width + 1) + 4, &temperature, 4);
+        }
+    }
     if (!block.empty()) {
         // The capture origin comes from BeginSave, independently of the Load bytes.
         std::memcpy(block.data() + 20, &x, 4);
