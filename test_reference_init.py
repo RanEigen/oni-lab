@@ -378,6 +378,39 @@ class ReferenceInitTests(unittest.TestCase):
                         self.assertEqual(result["frame_probe"]["fetch"], 2)
                         self.assertEqual(result["solid_events"]["fetch"], 1)
 
+            # The same pre-Start drift in all three runs is invisible to pairwise comparisons.
+            seed = root / "seed.simsave"
+            data = bytearray(initial.read_bytes())
+            data[29 + 16 * 5 + 4] ^= 1
+            seed.write_bytes(data)
+            seed_session = root / "seed.json"
+            seed_session.write_text(json.dumps(dict(manifest, initial_sha256=hashlib.sha256(data).hexdigest())))
+
+            def same_driver(args, **kwargs):
+                if args[0] != "synthetic-driver":
+                    return real_run(args, **kwargs)
+                publish(args[3], False, False)
+                return subprocess.CompletedProcess(args, 0)
+
+            for strict in (False, True):
+                with patch("reference_smoke.subprocess.run", side_effect=same_driver):
+                    result = run(library, root / f"seed-{strict}", "synthetic-driver", os.environ["ONI_SAVE"],
+                                 probe_inputs=(seed, frame), solid_events=True,
+                                 allocation=(batch, 2, 2), recorded_index=recorded / "index.json",
+                                 recorded_probe=recorded, recorded_session=seed_session,
+                                 post_fetch=True, require_load_match=strict, require_interior_change=strict)
+                for pair in ("recorded_vs_first", "recorded_vs_repeat", "comparison"):
+                    self.assertEqual(result[pair]["status"], "equal")
+                if strict:
+                    self.assertEqual((result["status"], result["check"]), ("different", "load_grid_changes"))
+                    for side in ("recorded", "first", "repeat"):
+                        change = result["load_grid_changes"][side]
+                        self.assertEqual(change["affected_cells"], 1)
+                        self.assertEqual(change["interior"]["affected_cells"], 1)
+                else:
+                    self.assertEqual(result["status"], "equal")
+                    self.assertNotIn("load_grid_changes", result)
+
             # Byte-identical outputs still need independent files for both runs.
             for mode in ("parent", "duplicate", "directory", "index", "snapshot", "probe", "events", "replace"):
                 with self.subTest(alias=mode):
@@ -600,11 +633,14 @@ class ReferenceInitTests(unittest.TestCase):
                     sys.executable, source / "seal_room.py", lib, combined, "3", "2",
                     "--capture", batch, initial, frame, "--driver", driver, "--driver-timeout", "30",
                     "--expected-library-sha256", fingerprint.upper(), "--replay-output", replay,
-                    "--save-tool", os.environ["ONI_SAVE"], "--require-processed", *options, *strict],
+                    "--save-tool", os.environ["ONI_SAVE"], "--require-processed", "--require-load-match",
+                    *options, *strict],
                     capture_output=True)
                 self.assertEqual(result.returncode, 3 if strict else 0, result.stderr)
                 summary = json.loads(result.stdout)
                 self.assertEqual(summary["capture"]["status"], "sealed")
+                for side in ("recorded", "first", "repeat"):
+                    self.assertEqual(summary["replay"]["load_grid_changes"][side]["status"], "equal")
                 self.assertEqual(summary["status"], "inconclusive" if strict else "equal")
                 if strict:
                     self.assertEqual(summary["replay"]["check"], "no_interior_change")
@@ -740,6 +776,7 @@ class ReferenceInitTests(unittest.TestCase):
             self.assertFalse(checked["replayed"])
             self.assertEqual(checked["recording"]["publications"], 2)
             strict_grid = ("--post-fetch-snapshot", "--require-processed", "--require-interior-change")
+            room_cli(capture, "load-audit", 2, "--verify-only", "--require-load-match")
             room_cli(capture, "single-grid", 2, "--require-interior-change")
             room_cli(post, "audit-grid", 2, "--verify-only", *strict_grid)
             border_only = room_cli(post, "border-only", 3, *strict_grid)

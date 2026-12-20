@@ -164,7 +164,7 @@ def room_entries(directory):
 
 
 def frame_grid_change(before, after, tool):
-    """Compare the two publication boundaries within a single v2 run."""
+    """Compare aligned cell arrays, excluding the SIMSAVE options byte."""
     layout, origin = grid_header(before)
     shape, start = grid_header(after)
     if layout != shape or origin != start:
@@ -243,7 +243,7 @@ def run_driver(command, stage, log_path, timeout):
 def run(library, output, driver, save_tool, probe_inputs=None, solid_events=False, allocation=None,
         recorded_index=None, recorded_probe=None, recorded_library_sha256=None, recorded_session=None,
         post_fetch=False, verify_only=False, room=None, require_processed=False, require_interior_change=False,
-        driver_timeout=None):
+        driver_timeout=None, require_load_match=False):
     check_driver_timeout(driver_timeout)
     require(not verify_only or driver_timeout is None, "--driver-timeout requires a live replay")
     if room is not None:
@@ -277,6 +277,8 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
     require(recorded_probe is None or probe_inputs, "--recorded-probe requires --probe INITIAL FRAME")
     require(not post_fetch or recorded_session is not None, "post-fetch snapshot requires --recorded-session")
     require(not verify_only or recorded_session is not None, "--verify-only requires --recorded-session")
+    require(not require_load_match or (recorded_session is not None and not verify_only),
+            "--require-load-match requires a live recorded session replay")
     require(not require_processed or (probe_inputs and not verify_only),
             "--require-processed requires a live --probe or --room replay")
     require(not require_interior_change or (post_fetch and not verify_only),
@@ -451,6 +453,13 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
                 report[f"recorded_probe_vs_{name}"] = observations
             if any(check["status"] == "different" for check in observations.values()):
                 report["status"] = "different"
+    if require_load_match:
+        # All runs may agree on the same change introduced before Start.
+        changes = {path.name: frame_grid_change(initial, path / "1.simsave", save_tool)
+                   for path in (baseline, first, repeat)}
+        report["load_grid_changes"] = changes
+        if report["status"] == "equal" and any(c["status"] != "equal" for c in changes.values()):
+            report.update(status="different", check="load_grid_changes")
     if post_fetch:
         # A change within a run is independent of agreement between runs.
         report["frame_grid_changes"] = {
@@ -494,6 +503,8 @@ def main():
                         help="require the fingerprint of the simulation library used for recording")
     parser.add_argument("--post-fetch-snapshot", action="store_true",
                         help="use v2 and save after both fetches (requires a safe backend boundary)")
+    parser.add_argument("--require-load-match", action="store_true",
+                        help="compare initial cell arrays with each pre-Start snapshot")
     parser.add_argument("--require-processed", action="store_true",
                         help="exit 3 if matching probes never report a positive processed-frame count")
     parser.add_argument("--require-interior-change", action="store_true",
@@ -507,7 +518,7 @@ def main():
                  args.allocation, args.recorded_index, args.recorded_probe, args.recorded_library_sha256,
                  args.recorded_session, args.post_fetch_snapshot, args.verify_only, room=args.room,
                  require_processed=args.require_processed, require_interior_change=args.require_interior_change,
-                 driver_timeout=args.driver_timeout)
+                 driver_timeout=args.driver_timeout, require_load_match=args.require_load_match)
     print(dump(report))
     return {"equal": 0, "verified": 0, "different": 1, "inconclusive": 3}[report["status"]]
 

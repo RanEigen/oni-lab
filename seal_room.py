@@ -83,6 +83,8 @@ def main():
     parser.add_argument("--replay-output", type=Path, metavar="NEW",
                         help="after capture and sealing, replay twice into a separate new directory")
     parser.add_argument("--save-tool", help="snapshot comparator for replay (default oni-save)")
+    parser.add_argument("--require-load-match", action="store_true",
+                        help="require replay and compare initial cell arrays with each pre-Start snapshot")
     parser.add_argument("--require-processed", action="store_true",
                         help="require a positive processed-frame count in every run")
     parser.add_argument("--require-interior-change", action="store_true",
@@ -101,7 +103,8 @@ def main():
         require(args.capture_log is None or args.capture_log.resolve() != output,
                 "capture log must differ from replay output")
     else:
-        require(args.save_tool is None and not args.require_processed and not args.require_interior_change,
+        require(args.save_tool is None and not args.require_processed and not args.require_interior_change
+                and not args.require_load_match,
                 "replay options require --replay-output")
     if args.capture:
         library = args.library.resolve(strict=True)
@@ -116,6 +119,7 @@ def main():
                                  room=(args.directory, args.width, args.height),
                                  recorded_library_sha256=args.expected_library_sha256,
                                  post_fetch=args.post_fetch_snapshot, driver_timeout=args.driver_timeout,
+                                 require_load_match=args.require_load_match,
                                  require_processed=args.require_processed,
                                  require_interior_change=args.require_interior_change)
             result = dict(status=replay["status"], capture=result, replay=replay)

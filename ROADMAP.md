@@ -595,3 +595,9 @@ python3 seal_room.py LIB CAPTURE 3 2 --capture BATCH INITIAL FRAME --replay-outp
 CAPTURE 和 REPLAY 使用两个独立的新目录。录制成功封存后，从 CAPTURE 重新读取清单和输入，沿用同一个库、驱动及每次调用的超时。可用 --save-tool 指定 oni-save。仅在后端已确认可安全读取第二次快照时追加 --post-fetch-snapshot 和 --require-interior-change。
 
 合并报告中 capture 记录封存结果，replay 保留三组比较。退出码 0 表示通过，1 表示差异，2 表示运行或输入错误，3 表示观测一致但未满足指定的活动条件。回放失败时保留已封存的录制，可用 reference_smoke.py 的 --room 单独重试。不传 --replay-output 时仍仅封存。合成后端覆盖单快照通过和双快照仅边界变化的情况。
+
+### M2：检查加载初态到启动前的格子变化
+
+如果实验预期加载不会改变格子，在 reference_smoke.py 的会话回放或 seal_room.py 的 --capture 配合 --replay-output 命令中追加 `--require-load-match`。此项与单快照、双快照均兼容，不能与 --verify-only 合用。默认仍允许后端在加载阶段调整初态。
+
+load_grid_changes 分别比较输入初态与 recorded、first、repeat 的启动前快照，检查尺寸、原点和含边框的格子字段位型，忽略选项字节。即使三方完全一致，加载阶段出现格子差异也返回 1，优先于帧活动不足的判定。合成测试让三方在同一个内部格子上偏离初态一位，验证三组相互比较均一致时仍能检出该差异。
