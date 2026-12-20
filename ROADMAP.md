@@ -601,3 +601,9 @@ CAPTURE 和 REPLAY 使用两个独立的新目录。录制成功封存后，从 
 如果实验预期加载不会改变格子，在 reference_smoke.py 的会话回放或 seal_room.py 的 --capture 配合 --replay-output 命令中追加 `--require-load-match`。此项与单快照、双快照均兼容，不能与 --verify-only 合用。默认仍允许后端在加载阶段调整初态。
 
 load_grid_changes 分别比较输入初态与 recorded、first、repeat 的启动前快照，检查尺寸、原点和含边框的格子字段位型，忽略选项字节。即使三方完全一致，加载阶段出现格子差异也返回 1，优先于帧活动不足的判定。合成测试让三方在同一个内部格子上偏离初态一位，验证三组相互比较均一致时仍能检出该差异。
+
+### M2：录制前核对同一候选库的接口
+
+将本机 `python3 preflight.py --interfaces` 的标准输出保存在私有目录。无需存档，缺少存档时预检仍会生成报告。在 `seal_room.py --capture` 命令中追加 `--preflight FILE`，可与独立确认的 --expected-library-sha256 同用。若预检支持 --reference-callback，可在生成报告时一并开启。报告包含 reference_callback_return 时只接受 matches；缺少此字段时没有验证回调类型。
+
+录制前按实际库的 SHA-256 唯一匹配候选 ELF，重新检查全部托管导入以及驱动使用的六个导出。未覆盖、未检查、歧义或报告损坏时返回 2，不启动驱动。不会按报告里的路径加载库，也不把预检内容写入会话。仅使用可信的本机报告和库。名称匹配不能验证 ABI、回调行为或同步安全。

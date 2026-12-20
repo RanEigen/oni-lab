@@ -1,19 +1,57 @@
 """Create session.json once, at the end of a quiescent RoomRecorder capture."""
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile
 
-from oni_lab import digest, dump, require
+from oni_lab import digest, dump, require, unique
+from preflight import match_imports
 from reference_smoke import (ROOM_INPUTS, check_driver_timeout, check_room, check_room_inputs,
                              library_difference, padded_layout, room_entries, run as replay_room,
                              run_driver, session_manifest)
 
 
+ROOM_EXPORTS = {"SIM_Initialize", "SIM_Shutdown", "SIM_HandleMessages",
+                "SIM_HandleMessage", "SIM_BeginSave", "SIM_EndSave"}
+
+
+def check_preflight(path, fingerprint):
+    """Only use report metadata. Never open a library path supplied by the report."""
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+    except (ValueError, OSError, RecursionError):
+        raise ValueError("cannot read valid preflight JSON") from None
+    require(isinstance(report, dict), "expected preflight object")
+    if "reference_callback_return" in report:
+        require(report["reference_callback_return"] == "matches",
+                "preflight callback return type not confirmed")
+    rows = report.get("sim_pinvoke_rows")
+    require(isinstance(rows, list) and rows and all(isinstance(row, str) for row in rows),
+            "expected nonempty preflight --interfaces imports")
+    libraries = report.get("simulation_libraries")
+    require(isinstance(libraries, list), "expected preflight library list")
+    candidates = [lib for lib in libraries if isinstance(lib, dict) and lib.get("sha256") == fingerprint]
+    require(len(candidates) == 1, "expected one preflight candidate with the selected library fingerprint")
+    table = candidates[0].get("dynamic_exports")
+    require(isinstance(table, dict) and table.get("status") == "inspected",
+            "selected library exports not inspected")
+    symbols = table.get("symbols")
+    require(isinstance(symbols, list) and all(isinstance(name, str) for name in symbols),
+            "invalid preflight export list")
+    # Recompute against just this ELF, ignoring cached matches for other candidates.
+    matches = match_imports(rows, [{"relative_path": "selected", "dynamic_exports": table}])
+    require(all(row.get("by_library", {}).get("selected") == "exported" for row in matches),
+            "selected library does not cover all preflight imports")
+    require(ROOM_EXPORTS <= {name.split("@@", 1)[0] for name in symbols},
+            "selected library lacks room driver exports")
+
+
 def capture_and_seal(library, directory, width, height, inputs, driver, post_fetch=False,
-                     driver_timeout=None, capture_log=None, expected_library_sha256=None):
+                     driver_timeout=None, capture_log=None, expected_library_sha256=None,
+                     preflight=None):
     check_driver_timeout(driver_timeout)
     expected = padded_layout(width, height)
     require(not os.path.lexists(directory), "capture requires a new directory")
@@ -26,6 +64,8 @@ def capture_and_seal(library, directory, width, height, inputs, driver, post_fet
     if expected_library_sha256 is not None:
         if difference := library_difference(expected_library_sha256, before["library_sha256"]):
             return difference
+    if preflight is not None:
+        check_preflight(preflight, before["library_sha256"])
     command = [driver, library, batch, directory, "--load", initial, "--start", "--capture-room", frame]
     if post_fetch:
         command.append("--post-fetch-snapshot")
@@ -72,6 +112,8 @@ def main():
     parser.add_argument("height", type=int, help="interior height")
     parser.add_argument("--capture", nargs=3, type=Path, metavar=("BATCH", "INITIAL", "FRAME"),
                         help="fingerprint inputs, run the reference driver and seal its recording")
+    parser.add_argument("--preflight", type=Path, metavar="JSON",
+                        help="check selected library against a local preflight --interfaces report")
     parser.add_argument("--expected-library-sha256", metavar="HASH",
                         help="check the selected library against preflight before starting capture")
     parser.add_argument("--driver", help="capture executable (default oni-reference-init)")
@@ -113,7 +155,8 @@ def main():
                                   args.capture, driver,
                                   args.post_fetch_snapshot, driver_timeout=args.driver_timeout,
                                   capture_log=args.capture_log,
-                                  expected_library_sha256=args.expected_library_sha256)
+                                  expected_library_sha256=args.expected_library_sha256,
+                                  preflight=args.preflight)
         if args.replay_output is not None and result["status"] == "sealed":
             replay = replay_room(library, args.replay_output, driver, args.save_tool or "oni-save",
                                  room=(args.directory, args.width, args.height),
@@ -125,7 +168,7 @@ def main():
             result = dict(status=replay["status"], capture=result, replay=replay)
     else:
         require(args.driver is None and args.driver_timeout is None and not args.post_fetch_snapshot
-                and args.capture_log is None and args.expected_library_sha256 is None,
+                and args.capture_log is None and args.expected_library_sha256 is None and args.preflight is None,
                 "driver options require --capture")
         result = seal_room(args.library, args.directory, args.width, args.height)
     print(dump(result))

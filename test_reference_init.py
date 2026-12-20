@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from oni_lab import diff_snapshots
-from seal_room import capture_and_seal
+from seal_room import capture_and_seal, check_preflight
 from reference_smoke import (frame_grid_change, compare_probes, compare_solid_events, probe_counts,
                              run, session_manifest, solid_batches)
 
@@ -57,6 +57,35 @@ class FrameProbeTests(unittest.TestCase):
 
 
 class RoomVerificationTests(unittest.TestCase):
+    def test_preflight_binds_imports_to_one_candidate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.json"
+            symbols = ["SIM_Initialize@@DEFAULT", "SIM_Shutdown", "SIM_HandleMessages",
+                       "SIM_HandleMessage", "SIM_BeginSave", "SIM_EndSave"]
+            fingerprint = "a" * 64
+            selected = dict(sha256=fingerprint, dynamic_exports=dict(status="inspected", symbols=symbols))
+            other = dict(selected, sha256="b" * 64)
+            report = dict(simulation_libraries=[selected, other],
+                          sim_pinvoke_rows=["1: void X::Init() 256 (SIM_Initialize SimDLL)"])
+            for callback in ({}, {"reference_callback_return": "matches"}):
+                path.write_text(json.dumps(dict(report, **callback)))
+                check_preflight(path, fingerprint)
+            for invalid in [
+                dict(reference_callback_return="unknown"), dict(reference_callback_return="differs"),
+                dict(sim_pinvoke_rows=[]), dict(sim_pinvoke_rows=["unparsed"]),
+                dict(simulation_libraries=[other]), dict(simulation_libraries=[selected, selected]),
+                *[dict(simulation_libraries=[other, dict(selected, dynamic_exports=table)]) for table in (
+                    dict(status="non_elf"), dict(status="inspected", symbols=symbols[:-1]),
+                    dict(status="inspected", symbols=["SIM_Initialize@PRIVATE", *symbols[1:]]))],
+            ]:
+                with self.subTest(invalid=invalid):
+                    path.write_text(json.dumps(dict(report, **invalid)))
+                    with self.assertRaises(ValueError):
+                        check_preflight(path, fingerprint)
+            path.write_text('{"private-key":1,"private-key":2}')
+            with self.assertRaisesRegex(ValueError, "^cannot read valid preflight JSON$"):
+                check_preflight(path, fingerprint)
+
     def test_private_driver_failures(self):
         source = Path(__file__).resolve().parent
         with tempfile.TemporaryDirectory() as tmp:
@@ -582,6 +611,17 @@ class ReferenceInitTests(unittest.TestCase):
                 return result
 
             fingerprint = record["library_sha256"]
+            from preflight import elf_exports
+            preflight = root / "preflight.json"
+            metadata = dict(sim_pinvoke_rows=["1: void X::Init() 256 (SIM_Initialize SimDLL)"],
+                            simulation_libraries=[dict(sha256=fingerprint, dynamic_exports=elf_exports(lib))])
+            preflight.write_text(json.dumps(dict(metadata, reference_callback_return="differs")))
+            with patch("seal_room.run_driver") as launch:
+                with self.assertRaisesRegex(ValueError, "callback"):
+                    capture_and_seal(lib, root / "blocked-callback", 3, 2, (batch, initial, frame),
+                                     driver, preflight=preflight)
+                launch.assert_not_called()
+            preflight.write_text(json.dumps(metadata))
             wrong = ("1" if fingerprint[0] == "0" else "0") + fingerprint[1:]
             for expected, code in ((wrong, 1), ("g" * 64, 2), (fingerprint[:-1], 2)):
                 with self.subTest(expected=expected):
@@ -633,6 +673,7 @@ class ReferenceInitTests(unittest.TestCase):
                     sys.executable, source / "seal_room.py", lib, combined, "3", "2",
                     "--capture", batch, initial, frame, "--driver", driver, "--driver-timeout", "30",
                     "--expected-library-sha256", fingerprint.upper(), "--replay-output", replay,
+                    "--preflight", preflight,
                     "--save-tool", os.environ["ONI_SAVE"], "--require-processed", "--require-load-match",
                     *options, *strict],
                     capture_output=True)
