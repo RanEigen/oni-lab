@@ -8,6 +8,7 @@ from itertools import zip_longest
 import re
 import shutil
 from pathlib import Path
+import stat
 import struct
 import subprocess
 import sys
@@ -135,6 +136,13 @@ def library_difference(expected, actual):
         return dict(status="different", check="library_sha256",
                     expected=expected.lower(), actual=actual)
     return None
+
+
+def check_replay_file(path):
+    require(not path.parent.is_symlink(), "linked replay directory")
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+            f"expected independent replay file: {path.parent.name}/{path.name}")
 
 
 def room_entries(directory):
@@ -372,8 +380,20 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
         if difference := input_difference(name, "after"):
             return difference
         index = directory / "index.json"
+        check_replay_file(index)
         entries = snapshot_index(index)
         require([row["step"] for row in entries] == steps, "unexpected replay publication steps")
+        observations = [index]
+        if probe_inputs:
+            observations.append(directory / "frame-probe.json")
+            if solid_events:
+                observations.append(directory / "solid-events.json")
+        for row in entries:
+            require(row["snapshot"] == f"{row['publication']}.simsave",
+                    "unexpected replay snapshot name")
+            observations.append(directory / row["snapshot"])
+        for path in observations[1:]:
+            check_replay_file(path)
         for row in entries:
             path = directory / row["snapshot"]
             layout, _ = grid_header(path)
@@ -387,16 +407,13 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
         if post_fetch:
             pairs[name] = [directory / row["snapshot"] for row in entries]
         if name == "first":
-            observation_hashes[index] = digest(index)
-            for row in entries:
-                snapshot = directory / row["snapshot"]
-                observation_hashes[snapshot] = digest(snapshot)
-            if probe_inputs:
-                observation_hashes[directory / "frame-probe.json"] = digest(directory / "frame-probe.json")
-                if solid_events:
-                    observation_hashes[directory / "solid-events.json"] = digest(directory / "solid-events.json")
+            for path in observations:
+                observation_hashes[path] = digest(path)
 
     for path, original in observation_hashes.items():
+        # The second driver may have replaced an earlier file with a link
+        # to identical bytes. A digest alone cannot detect that substitution.
+        check_replay_file(path)
         current = digest(path)
         if current != original:
             return dict(status="different", check="observation_sha256", source=path.parent.name,

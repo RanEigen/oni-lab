@@ -378,6 +378,48 @@ class ReferenceInitTests(unittest.TestCase):
                         self.assertEqual(result["frame_probe"]["fetch"], 2)
                         self.assertEqual(result["solid_events"]["fetch"], 1)
 
+            # Byte-identical outputs still need independent files for both runs.
+            for mode in ("parent", "duplicate", "directory", "index", "snapshot", "probe", "events", "replace"):
+                with self.subTest(alias=mode):
+                    output = root / ("alias-" + mode)
+
+                    def alias_driver(args, **kwargs):
+                        if args[0] != "synthetic-driver":
+                            return real_run(args, **kwargs)
+                        directory = args[3]
+                        first = output / "first"
+                        if directory == first:
+                            publish(first, False, False)
+                        elif mode == "directory":
+                            directory.symlink_to(first, target_is_directory=True)
+                        else:
+                            publish(directory, False, False)
+                            if mode in ("parent", "duplicate"):
+                                index = directory / "index.json"
+                                rows = json.loads(index.read_text())
+                                rows[1]["snapshot"] = "../first/2.simsave" if mode == "parent" else "1.simsave"
+                                index.write_text(json.dumps(rows))
+                            else:
+                                name = {"index": "index.json", "snapshot": "2.simsave", "probe": "frame-probe.json",
+                                        "events": "solid-events.json", "replace": "1.simsave"}[mode]
+                                target, source = directory / name, first / name
+                                if mode == "replace":
+                                    target, source = source, target
+                                target.unlink()
+                                if mode in ("snapshot", "events"):
+                                    os.link(source, target)
+                                else:
+                                    target.symlink_to(source)
+                        return subprocess.CompletedProcess(args, 0)
+
+                    with patch("reference_smoke.subprocess.run", side_effect=alias_driver):
+                        with self.assertRaisesRegex(ValueError, "replay"):
+                            run(library, output, "synthetic-driver", os.environ["ONI_SAVE"],
+                                probe_inputs=(initial, frame), solid_events=True,
+                                allocation=(batch, 2, 2), recorded_index=recorded / "index.json",
+                                recorded_probe=recorded, recorded_session=recorded / "session.json",
+                                post_fetch=True)
+
             # Valid 5x4 snapshots in a 4x4 experiment must not hide probe differences.
             for resized in (("first",), ("repeat",), ("first", "repeat")):
                 with self.subTest(resized=resized):
