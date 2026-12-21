@@ -607,3 +607,7 @@ load_grid_changes 分别比较输入初态与 recorded、first、repeat 的启�
 将本机 `python3 preflight.py --interfaces` 的标准输出保存在私有目录。无需存档，缺少存档时预检仍会生成报告。在 `seal_room.py --capture` 命令中追加 `--preflight FILE`，可与独立确认的 --expected-library-sha256 同用。若预检支持 --reference-callback，可在生成报告时一并开启。报告包含 reference_callback_return 时只接受 matches；缺少此字段时没有验证回调类型。
 
 录制前按实际库的 SHA-256 唯一匹配候选 ELF，重新检查全部托管导入以及驱动使用的六个导出。未覆盖、未检查、歧义或报告损坏时返回 2，不启动驱动。不会按报告里的路径加载库，也不把预检内容写入会话。仅使用可信的本机报告和库。名称匹配不能验证 ABI、回调行为或同步安全。
+
+单独重试时可运行 `python3 reference_smoke.py LIB NEW --room CAPTURE 3 2 --preflight FILE --verify-only`。此命令只核对接口元数据和已封存的会话，不加载模拟库。实际回放时去掉 --verify-only，双快照仍需显式开启 --post-fetch-snapshot。分开指定输入时须提供 --recorded-session。录制后直接回放也会在回放前重新核对指定的报告。
+
+预检失败时不会创建回放目录。成功时回放报告的 preflight 仅包含托管导入行数、驱动所需导出数和回调返回类型检查状态。not_checked 表示没有该项证据，matches 仅表示报告记录的返回类型匹配。预检文件中的路径和符号表不会复制进该摘要。

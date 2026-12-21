@@ -15,6 +15,7 @@ import sys
 import zlib
 
 from oni_lab import diff_snapshots, digest, dump, integer, keys, require, snapshot_index, unique
+from preflight import match_imports
 
 
 def probe_counts(directory):
@@ -127,6 +128,43 @@ def grid_header(path):
 
 
 ROOM_INPUTS = ("allocation.onimsg", "initial.simsave", "frame.onimsg", "frame-probe.json", "solid-events.json")
+
+
+ROOM_EXPORTS = {"SIM_Initialize", "SIM_Shutdown", "SIM_HandleMessages",
+                "SIM_HandleMessage", "SIM_BeginSave", "SIM_EndSave"}
+
+
+def check_preflight(path, fingerprint):
+    """Only use report metadata. Never open a library path supplied by the report."""
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+    except (ValueError, OSError, RecursionError):
+        raise ValueError("cannot read valid preflight JSON") from None
+    require(isinstance(report, dict), "expected preflight object")
+    if "reference_callback_return" in report:
+        require(report["reference_callback_return"] == "matches",
+                "preflight callback return type not confirmed")
+    rows = report.get("sim_pinvoke_rows")
+    require(isinstance(rows, list) and rows and all(isinstance(row, str) for row in rows),
+            "expected nonempty preflight --interfaces imports")
+    libraries = report.get("simulation_libraries")
+    require(isinstance(libraries, list), "expected preflight library list")
+    candidates = [lib for lib in libraries if isinstance(lib, dict) and lib.get("sha256") == fingerprint]
+    require(len(candidates) == 1, "expected one preflight candidate with the selected library fingerprint")
+    table = candidates[0].get("dynamic_exports")
+    require(isinstance(table, dict) and table.get("status") == "inspected",
+            "selected library exports not inspected")
+    symbols = table.get("symbols")
+    require(isinstance(symbols, list) and all(isinstance(name, str) for name in symbols),
+            "invalid preflight export list")
+    # Recompute against just this ELF, ignoring cached matches for other candidates.
+    matches = match_imports(rows, [{"relative_path": "selected", "dynamic_exports": table}])
+    require(all(row.get("by_library", {}).get("selected") == "exported" for row in matches),
+            "selected library does not cover all preflight imports")
+    require(ROOM_EXPORTS <= {name.split("@@", 1)[0] for name in symbols},
+            "selected library lacks room driver exports")
+    return dict(import_rows=len(matches), driver_exports=len(ROOM_EXPORTS),
+                callback_return=report.get("reference_callback_return", "not_checked"))
 
 
 def library_difference(expected, actual):
@@ -243,7 +281,7 @@ def run_driver(command, stage, log_path, timeout):
 def run(library, output, driver, save_tool, probe_inputs=None, solid_events=False, allocation=None,
         recorded_index=None, recorded_probe=None, recorded_library_sha256=None, recorded_session=None,
         post_fetch=False, verify_only=False, room=None, require_processed=False, require_interior_change=False,
-        driver_timeout=None, require_load_match=False):
+        driver_timeout=None, require_load_match=False, preflight=None):
     check_driver_timeout(driver_timeout)
     require(not verify_only or driver_timeout is None, "--driver-timeout requires a live replay")
     if room is not None:
@@ -299,11 +337,16 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
         if difference := library_difference(recorded_library_sha256, library_hash):
             return difference
         recorded_library_sha256 = library_hash
+    if preflight is not None:
+        require(recorded_session is not None, "--preflight requires --room or --recorded-session")
+        interface_summary = check_preflight(preflight, library_hash)
     output.mkdir()
     batch = output / "allocation.onimsg"
     shutil.copyfile(source, batch)
     report = {"case": case, "input_source": provenance,
               "library_sha256": library_hash, "batch_sha256": digest(batch)}
+    if preflight is not None:
+        report["preflight"] = interface_summary
     if recorded_library_sha256 is not None:
         report["recorded_library_sha256"] = recorded_library_sha256
     # Preserve the original expectations while the two drivers run.
@@ -499,6 +542,8 @@ def main():
                         help="compare each replay with the recorded snapshot sequence")
     parser.add_argument("--recorded-probe", type=Path, metavar="DIRECTORY",
                         help="compare each replay with recorded frame counts and selected events")
+    parser.add_argument("--preflight", type=Path, metavar="JSON",
+                        help="check recorded session library against local preflight --interfaces metadata")
     parser.add_argument("--recorded-library-sha256", metavar="HASH",
                         help="require the fingerprint of the simulation library used for recording")
     parser.add_argument("--post-fetch-snapshot", action="store_true",
@@ -518,7 +563,8 @@ def main():
                  args.allocation, args.recorded_index, args.recorded_probe, args.recorded_library_sha256,
                  args.recorded_session, args.post_fetch_snapshot, args.verify_only, room=args.room,
                  require_processed=args.require_processed, require_interior_change=args.require_interior_change,
-                 driver_timeout=args.driver_timeout, require_load_match=args.require_load_match)
+                 driver_timeout=args.driver_timeout, require_load_match=args.require_load_match,
+                 preflight=args.preflight)
     print(dump(report))
     return {"equal": 0, "verified": 0, "different": 1, "inconclusive": 3}[report["status"]]
 

@@ -11,8 +11,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from oni_lab import diff_snapshots
-from seal_room import capture_and_seal, check_preflight
-from reference_smoke import (frame_grid_change, compare_probes, compare_solid_events, probe_counts,
+from seal_room import capture_and_seal
+from reference_smoke import (check_preflight, frame_grid_change, compare_probes, compare_solid_events, probe_counts,
                              run, session_manifest, solid_batches)
 
 
@@ -621,6 +621,18 @@ class ReferenceInitTests(unittest.TestCase):
                     capture_and_seal(lib, root / "blocked-callback", 3, 2, (batch, initial, frame),
                                      driver, preflight=preflight)
                 launch.assert_not_called()
+            rejection = room_cli(capture, "callback-blocked", 2, "--preflight", preflight)
+            self.assertIn("callback", rejection["detail"])
+            preflight.write_text(json.dumps(dict(metadata, reference_callback_return="matches",
+                                                  game_directory="private-location")))
+            audit = room_cli(capture, "interfaces-audit", 0, "--preflight", preflight,
+                             "--verify-only", "--driver", root / "missing-driver")
+            self.assertFalse(audit["replayed"])
+            self.assertEqual(audit["preflight"], dict(import_rows=1, driver_exports=6, callback_return="matches"))
+            self.assertNotIn("private-location", json.dumps(audit))
+            preflight.write_text(json.dumps(dict(metadata, simulation_libraries=[])))
+            rejected = room_cli(capture, "wrong-library", 2, "--preflight", preflight, "--verify-only")
+            self.assertIn("fingerprint", rejected["detail"])
             preflight.write_text(json.dumps(metadata))
             wrong = ("1" if fingerprint[0] == "0" else "0") + fingerprint[1:]
             for expected, code in ((wrong, 1), ("g" * 64, 2), (fingerprint[:-1], 2)):
@@ -647,7 +659,10 @@ class ReferenceInitTests(unittest.TestCase):
                     self.assertEqual((directory / path.name).read_bytes(), path.read_bytes())
                 self.assertFalse((directory / "session.json").exists())
                 self.assertEqual(finalize(directory)["format"], f"oni-room-v{version}")
-                report = room_cli(directory, f"native-replay-{version}", 0, "--driver-timeout", "30", *options)
+                report = room_cli(directory, f"native-replay-{version}", 0, "--driver-timeout", "30",
+                                  "--preflight", preflight, *options)
+                self.assertEqual(report["preflight"], dict(import_rows=1, driver_exports=6,
+                                                           callback_return="not_checked"))
                 for pair in ("recorded_vs_first", "recorded_vs_repeat", "comparison"):
                     self.assertEqual(report[pair], dict(status="equal", publications=version))
                 self.assertEqual(report["recorded_probe_vs_repeat"]["solid_events"]["status"], "equal")
@@ -680,6 +695,7 @@ class ReferenceInitTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 3 if strict else 0, result.stderr)
                 summary = json.loads(result.stdout)
                 self.assertEqual(summary["capture"]["status"], "sealed")
+                self.assertEqual(summary["replay"]["preflight"], report["preflight"])
                 for side in ("recorded", "first", "repeat"):
                     self.assertEqual(summary["replay"]["load_grid_changes"][side]["status"], "equal")
                 self.assertEqual(summary["status"], "inconclusive" if strict else "equal")
