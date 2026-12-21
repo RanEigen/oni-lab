@@ -8,13 +8,14 @@ from tempfile import NamedTemporaryFile
 
 from oni_lab import digest, dump, require
 from reference_smoke import (ROOM_INPUTS, check_driver_timeout, check_preflight, check_room, check_room_inputs,
-                             library_difference, padded_layout, room_entries, run as replay_room,
+                             input_mismatch, library_difference, padded_layout, room_entries,
+                             room_input_sha256, run as replay_room,
                              run_driver, session_manifest)
 
 
 def capture_and_seal(library, directory, width, height, inputs, driver, post_fetch=False,
                      driver_timeout=None, capture_log=None, expected_library_sha256=None,
-                     preflight=None, managed_assembly=None):
+                     preflight=None, managed_assembly=None, expected_input_sha256=None):
     check_driver_timeout(driver_timeout)
     require(managed_assembly is None or preflight is not None, "--managed-assembly requires --preflight")
     expected = padded_layout(width, height)
@@ -27,6 +28,9 @@ def capture_and_seal(library, directory, width, height, inputs, driver, post_fet
                   format="oni-room-v2" if post_fetch else "oni-room-v1")
     if expected_library_sha256 is not None:
         if difference := library_difference(expected_library_sha256, before["library_sha256"]):
+            return difference
+    if expected_input_sha256 is not None:
+        if difference := input_mismatch(expected_input_sha256, before):
             return difference
     if preflight is not None:
         check_preflight(preflight, before["library_sha256"], managed_assembly)
@@ -65,7 +69,8 @@ def seal_room(library, directory, width, height, *, before=None):
         os.link(temp.name, target)
     finally:
         Path(temp.name).unlink()
-    return dict(status="sealed", format=manifest["format"], recording=summary)
+    return dict(status="sealed", format=manifest["format"], recording=summary,
+                input_sha256=room_input_sha256(manifest))
 
 
 def main():
@@ -76,6 +81,8 @@ def main():
     parser.add_argument("height", type=int, help="interior height")
     parser.add_argument("--capture", nargs=3, type=Path, metavar=("BATCH", "INITIAL", "FRAME"),
                         help="fingerprint inputs, run the reference driver and seal its recording")
+    parser.add_argument("--expected-input-sha256", metavar="HASH",
+                        help="require the combined allocation, initial grid and frame fingerprint")
     parser.add_argument("--managed-assembly", type=Path, metavar="DLL",
                         help="check the supplied assembly size and SHA-256 against --preflight")
     parser.add_argument("--preflight", type=Path, metavar="JSON",
@@ -122,12 +129,14 @@ def main():
                                   args.post_fetch_snapshot, driver_timeout=args.driver_timeout,
                                   capture_log=args.capture_log,
                                   expected_library_sha256=args.expected_library_sha256,
+                                  expected_input_sha256=args.expected_input_sha256,
                                   preflight=args.preflight, managed_assembly=args.managed_assembly)
         if args.replay_output is not None and result["status"] == "sealed":
             replay = replay_room(library, args.replay_output, driver, args.save_tool or "oni-save",
                                  room=(args.directory, args.width, args.height),
                                  preflight=args.preflight, managed_assembly=args.managed_assembly,
                                  recorded_library_sha256=args.expected_library_sha256,
+                                 expected_input_sha256=result["input_sha256"],
                                  post_fetch=args.post_fetch_snapshot, driver_timeout=args.driver_timeout,
                                  require_load_match=args.require_load_match,
                                  require_processed=args.require_processed,
@@ -136,7 +145,7 @@ def main():
     else:
         require(args.driver is None and args.driver_timeout is None and not args.post_fetch_snapshot
                 and args.capture_log is None and args.expected_library_sha256 is None and args.preflight is None
-                and args.managed_assembly is None,
+                and args.managed_assembly is None and args.expected_input_sha256 is None,
                 "driver options require --capture")
         result = seal_room(args.library, args.directory, args.width, args.height)
     print(dump(result))

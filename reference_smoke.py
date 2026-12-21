@@ -1,5 +1,6 @@
 """Compare independent allocation and frame replays under the Rust reference profile."""
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -69,6 +70,21 @@ SESSION_FIELDS = ("library_sha256", "batch_sha256", "initial_sha256", "frame_sha
 
 
 POST_FIELD = "post_fetch_sha256"
+
+
+def room_input_sha256(fields):
+    """Identify the three ordered, pointer-free inputs independently of observations and backend."""
+    keys = ("batch_sha256", "initial_sha256", "frame_sha256")
+    payload = b"".join(bytes.fromhex(fields[key]) for key in keys)
+    return hashlib.sha256(b"oni-room-input-v1\0" + payload).hexdigest()
+
+
+def input_mismatch(expected, fields):
+    require(re.fullmatch(r"[0-9a-fA-F]{64}", expected), "expected a 64-digit hexadecimal input SHA-256")
+    actual = room_input_sha256(fields)
+    if actual != expected.lower():
+        return dict(status="different", check="input_sha256", expected=expected.lower(), actual=actual)
+    return None
 
 
 def session_manifest(library, batch, initial, frame, snapshot, counts, events, *, post_fetch=None):
@@ -296,7 +312,8 @@ def run_driver(command, stage, log_path, timeout):
 def run(library, output, driver, save_tool, probe_inputs=None, solid_events=False, allocation=None,
         recorded_index=None, recorded_probe=None, recorded_library_sha256=None, recorded_session=None,
         post_fetch=False, verify_only=False, room=None, require_processed=False, require_interior_change=False,
-        driver_timeout=None, require_load_match=False, preflight=None, managed_assembly=None):
+        driver_timeout=None, require_load_match=False, preflight=None, managed_assembly=None,
+        expected_input_sha256=None):
     check_driver_timeout(driver_timeout)
     require(managed_assembly is None or preflight is not None, "--managed-assembly requires --preflight")
     require(not verify_only or driver_timeout is None, "--driver-timeout requires a live replay")
@@ -347,6 +364,10 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
             require(recorded_library_sha256.lower() == manifest["library_sha256"],
                     "conflicting recorded library fingerprints")
         recorded_library_sha256 = manifest["library_sha256"]
+    if expected_input_sha256 is not None:
+        require(recorded_session is not None, "--expected-input-sha256 requires a recorded session")
+        if difference := input_mismatch(expected_input_sha256, manifest):
+            return difference
     library = Path(library).resolve(strict=True)
     library_hash = digest(library)
     if recorded_library_sha256 is not None:
@@ -414,6 +435,7 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
                 return dict(status="different", check=key, expected=manifest[key], actual=actual[key])
         report["recording"] = check_room(batch, initial, frame, baseline, staged, expected)
         report["verified_session"] = manifest
+        report["input_sha256"] = room_input_sha256(actual)
         if verify_only:
             return dict(report, status="verified", replayed=False)
     # Compare each boundary with the original digests, never with a fresh baseline.
@@ -558,6 +580,8 @@ def main():
                         help="compare each replay with the recorded snapshot sequence")
     parser.add_argument("--recorded-probe", type=Path, metavar="DIRECTORY",
                         help="compare each replay with recorded frame counts and selected events")
+    parser.add_argument("--expected-input-sha256", metavar="HASH",
+                        help="require the combined allocation, initial grid and frame fingerprint")
     parser.add_argument("--managed-assembly", type=Path, metavar="DLL",
                         help="check the supplied assembly size and SHA-256 against --preflight")
     parser.add_argument("--preflight", type=Path, metavar="JSON",
@@ -582,7 +606,8 @@ def main():
                  args.recorded_session, args.post_fetch_snapshot, args.verify_only, room=args.room,
                  require_processed=args.require_processed, require_interior_change=args.require_interior_change,
                  driver_timeout=args.driver_timeout, require_load_match=args.require_load_match,
-                 preflight=args.preflight, managed_assembly=args.managed_assembly)
+                 preflight=args.preflight, managed_assembly=args.managed_assembly,
+                 expected_input_sha256=args.expected_input_sha256)
     print(dump(report))
     return {"equal": 0, "verified": 0, "different": 1, "inconclusive": 3}[report["status"]]
 

@@ -13,7 +13,7 @@ from unittest.mock import patch
 from oni_lab import diff_snapshots
 from seal_room import capture_and_seal
 from reference_smoke import (check_preflight, frame_grid_change, compare_probes, compare_solid_events, probe_counts,
-                             run, session_manifest, solid_batches)
+                             room_input_sha256, run, session_manifest, solid_batches)
 
 
 class FrameProbeTests(unittest.TestCase):
@@ -57,6 +57,15 @@ class FrameProbeTests(unittest.TestCase):
 
 
 class RoomVerificationTests(unittest.TestCase):
+    def test_room_input_identity(self):
+        fields = dict(batch_sha256="11" * 32, initial_sha256="22" * 32, frame_sha256="33" * 32)
+        expected = hashlib.sha256(b"oni-room-input-v1\0" + bytes([17])*32 + bytes([34])*32 + bytes([51])*32)
+        self.assertEqual(room_input_sha256(fields), expected.hexdigest())
+        for key in fields:
+            self.assertNotEqual(room_input_sha256(dict(fields, **{key: "44"*32})), expected.hexdigest())
+        self.assertEqual(room_input_sha256(dict(fields, library_sha256="55"*32, events_sha256="66"*32,
+                                                post_fetch_sha256="77"*32)), expected.hexdigest())
+
     def test_preflight_binds_imports_to_one_candidate(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "report.json"
@@ -659,6 +668,18 @@ class ReferenceInitTests(unittest.TestCase):
             audit = room_cli(capture, "interfaces-audit", 0, "--preflight", preflight,
                              "--managed-assembly", assembly, "--verify-only", "--driver", root / "missing-driver")
             self.assertFalse(audit["replayed"])
+            identity = audit["input_sha256"]
+            wrong_input = ("0" if identity[0] != "0" else "1") + identity[1:]
+            failed = room_cli(capture, "wrong-input", 1, "--expected-input-sha256", wrong_input)
+            self.assertEqual(failed, dict(status="different", check="input_sha256",
+                                          expected=wrong_input, actual=identity))
+            self.assertFalse((root / "wrong-input").exists())
+            room_cli(capture, "invalid-input", 2, "--expected-input-sha256", "bad")
+            with patch("seal_room.run_driver") as launch:
+                rejected = capture_and_seal(lib, root / "wrong-seed", 3, 2, (batch, initial, frame),
+                                            driver, expected_input_sha256=wrong_input)
+                self.assertEqual(rejected, failed)
+                launch.assert_not_called()
             self.assertEqual(audit["preflight"], dict(import_rows=1, driver_exports=6, callback_return="matches",
                                                      managed_assembly="matches"))
             self.assertNotIn("private-location", json.dumps(audit))
@@ -721,12 +742,15 @@ class ReferenceInitTests(unittest.TestCase):
                     "--capture", batch, initial, frame, "--driver", driver, "--driver-timeout", "30",
                     "--expected-library-sha256", fingerprint.upper(), "--replay-output", replay,
                     "--preflight", preflight, "--managed-assembly", assembly,
+                    "--expected-input-sha256", identity.upper(),
                     "--save-tool", os.environ["ONI_SAVE"], "--require-processed", "--require-load-match",
                     *options, *strict],
                     capture_output=True)
                 self.assertEqual(result.returncode, 3 if strict else 0, result.stderr)
                 summary = json.loads(result.stdout)
                 self.assertEqual(summary["capture"]["status"], "sealed")
+                for phase in ("capture", "replay"):
+                    self.assertEqual(summary[phase]["input_sha256"], identity)
                 self.assertEqual(summary["replay"]["preflight"], dict(report["preflight"], managed_assembly="matches"))
                 for side in ("recorded", "first", "repeat"):
                     self.assertEqual(summary["replay"]["load_grid_changes"][side]["status"], "equal")
@@ -885,6 +909,7 @@ class ReferenceInitTests(unittest.TestCase):
             struct.pack_into("<f", predicted, 29 + 16 * 6 + 4, 301.0)
             self.assertEqual((heated / "2.simsave").read_bytes(), predicted)
             active = room_cli(heated, "heated-replay", 0, *strict_grid)
+            self.assertNotEqual(active["input_sha256"], identity)
             for side in ("recorded", "first", "repeat"):
                 change = active["frame_grid_changes"][side]
                 self.assertEqual(change["interior"], dict(cells=6, affected_cells=1,
