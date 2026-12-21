@@ -86,6 +86,25 @@ class RoomVerificationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "^cannot read valid preflight JSON$"):
                 check_preflight(path, fingerprint)
 
+    def test_preflight_rejects_stale_managed_metadata(self):
+        from preflight import artifact
+        with tempfile.TemporaryDirectory() as tmp:
+            assembly = Path(tmp) / "private-assembly.dll"
+            report = Path(tmp) / "report.json"
+            assembly.write_bytes(b"old")
+            metadata = artifact(assembly)
+            for content, entry in [(b"new", metadata), (b"longer", metadata), (b"old", {}),
+                                   (b"old", dict(metadata, bytes=False)), (None, metadata)]:
+                with self.subTest(content=content, entry=entry):
+                    if content is None:
+                        assembly.unlink()
+                    else:
+                        assembly.write_bytes(content)
+                    report.write_text(json.dumps(dict(managed_assembly=entry)))
+                    with self.assertRaisesRegex(ValueError, "managed assembly") as failure:
+                        check_preflight(report, "a" * 64, assembly)
+                    self.assertNotIn(assembly.name, str(failure.exception))
+
     def test_private_driver_failures(self):
         source = Path(__file__).resolve().parent
         with tempfile.TemporaryDirectory() as tmp:
@@ -611,9 +630,11 @@ class ReferenceInitTests(unittest.TestCase):
                 return result
 
             fingerprint = record["library_sha256"]
-            from preflight import elf_exports
+            from preflight import artifact, elf_exports
             preflight = root / "preflight.json"
-            metadata = dict(sim_pinvoke_rows=["1: void X::Init() 256 (SIM_Initialize SimDLL)"],
+            assembly = root / "synthetic-managed.dll"
+            assembly.write_bytes(b"fixture-a")
+            metadata = dict(managed_assembly=artifact(assembly), sim_pinvoke_rows=["1: void X::Init() 256 (SIM_Initialize SimDLL)"],
                             simulation_libraries=[dict(sha256=fingerprint, dynamic_exports=elf_exports(lib))])
             preflight.write_text(json.dumps(dict(metadata, reference_callback_return="differs")))
             with patch("seal_room.run_driver") as launch:
@@ -625,10 +646,21 @@ class ReferenceInitTests(unittest.TestCase):
             self.assertIn("callback", rejection["detail"])
             preflight.write_text(json.dumps(dict(metadata, reference_callback_return="matches",
                                                   game_directory="private-location")))
+            assembly.write_bytes(b"fixture-b")
+            with patch("seal_room.run_driver") as launch:
+                with self.assertRaisesRegex(ValueError, "managed assembly differs"):
+                    capture_and_seal(lib, root / "stale", 3, 2, (batch, initial, frame), driver,
+                                     preflight=preflight, managed_assembly=assembly)
+                launch.assert_not_called()
+            stale = room_cli(capture, "stale-replay", 2, "--preflight", preflight, "--managed-assembly", assembly)
+            self.assertIn("managed assembly differs", stale["detail"])
+            room_cli(capture, "no-report", 2, "--managed-assembly", assembly)
+            assembly.write_bytes(b"fixture-a")
             audit = room_cli(capture, "interfaces-audit", 0, "--preflight", preflight,
-                             "--verify-only", "--driver", root / "missing-driver")
+                             "--managed-assembly", assembly, "--verify-only", "--driver", root / "missing-driver")
             self.assertFalse(audit["replayed"])
-            self.assertEqual(audit["preflight"], dict(import_rows=1, driver_exports=6, callback_return="matches"))
+            self.assertEqual(audit["preflight"], dict(import_rows=1, driver_exports=6, callback_return="matches",
+                                                     managed_assembly="matches"))
             self.assertNotIn("private-location", json.dumps(audit))
             preflight.write_text(json.dumps(dict(metadata, simulation_libraries=[])))
             rejected = room_cli(capture, "wrong-library", 2, "--preflight", preflight, "--verify-only")
@@ -688,14 +720,14 @@ class ReferenceInitTests(unittest.TestCase):
                     sys.executable, source / "seal_room.py", lib, combined, "3", "2",
                     "--capture", batch, initial, frame, "--driver", driver, "--driver-timeout", "30",
                     "--expected-library-sha256", fingerprint.upper(), "--replay-output", replay,
-                    "--preflight", preflight,
+                    "--preflight", preflight, "--managed-assembly", assembly,
                     "--save-tool", os.environ["ONI_SAVE"], "--require-processed", "--require-load-match",
                     *options, *strict],
                     capture_output=True)
                 self.assertEqual(result.returncode, 3 if strict else 0, result.stderr)
                 summary = json.loads(result.stdout)
                 self.assertEqual(summary["capture"]["status"], "sealed")
-                self.assertEqual(summary["replay"]["preflight"], report["preflight"])
+                self.assertEqual(summary["replay"]["preflight"], dict(report["preflight"], managed_assembly="matches"))
                 for side in ("recorded", "first", "repeat"):
                     self.assertEqual(summary["replay"]["load_grid_changes"][side]["status"], "equal")
                 self.assertEqual(summary["status"], "inconclusive" if strict else "equal")

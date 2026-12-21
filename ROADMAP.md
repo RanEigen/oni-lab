@@ -611,3 +611,9 @@ load_grid_changes 分别比较输入初态与 recorded、first、repeat 的启�
 单独重试时可运行 `python3 reference_smoke.py LIB NEW --room CAPTURE 3 2 --preflight FILE --verify-only`。此命令只核对接口元数据和已封存的会话，不加载模拟库。实际回放时去掉 --verify-only，双快照仍需显式开启 --post-fetch-snapshot。分开指定输入时须提供 --recorded-session。录制后直接回放也会在回放前重新核对指定的报告。
 
 预检失败时不会创建回放目录。成功时回放报告的 preflight 仅包含托管导入行数、驱动所需导出数和回调返回类型检查状态。not_checked 表示没有该项证据，matches 仅表示报告记录的返回类型匹配。预检文件中的路径和符号表不会复制进该摘要。
+
+### M2：识别过期的托管接口报告
+
+使用 --preflight 时可追加 `--managed-assembly DLL`，明确指定当前安装的 Assembly-CSharp.dll。录制、单独回放、--verify-only 和录制后的回放会在各阶段创建输出前核对该文件的字节数与 SHA-256。即使模拟库未变，程序集缺失、元数据不完整或内容不符也会返回 2。只读取指定文件，不执行程序集，不使用报告里的路径。
+
+核对通过时，回放摘要的 preflight.managed_assembly 为 matches。未指定时不输出此字段。此项只核对报告与当前文件的一致性，不验证报告来源、录制时的程序集版本或 ABI。

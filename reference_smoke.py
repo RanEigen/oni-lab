@@ -134,13 +134,25 @@ ROOM_EXPORTS = {"SIM_Initialize", "SIM_Shutdown", "SIM_HandleMessages",
                 "SIM_HandleMessage", "SIM_BeginSave", "SIM_EndSave"}
 
 
-def check_preflight(path, fingerprint):
+def check_preflight(path, fingerprint, managed_assembly=None):
     """Only use report metadata. Never open a library path supplied by the report."""
     try:
         report = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
     except (ValueError, OSError, RecursionError):
         raise ValueError("cannot read valid preflight JSON") from None
     require(isinstance(report, dict), "expected preflight object")
+    if managed_assembly is not None:
+        artifact = report.get("managed_assembly")
+        require(isinstance(artifact, dict) and integer(artifact.get("bytes"))
+                and isinstance(artifact.get("sha256"), str),
+                "expected managed assembly size and fingerprint in preflight")
+        try:
+            require(managed_assembly.is_file(), "expected a managed assembly file")
+            require(managed_assembly.stat().st_size == artifact["bytes"]
+                    and digest(managed_assembly) == artifact["sha256"],
+                    "managed assembly differs from preflight")
+        except OSError:
+            raise ValueError("cannot read managed assembly") from None
     if "reference_callback_return" in report:
         require(report["reference_callback_return"] == "matches",
                 "preflight callback return type not confirmed")
@@ -163,8 +175,11 @@ def check_preflight(path, fingerprint):
             "selected library does not cover all preflight imports")
     require(ROOM_EXPORTS <= {name.split("@@", 1)[0] for name in symbols},
             "selected library lacks room driver exports")
-    return dict(import_rows=len(matches), driver_exports=len(ROOM_EXPORTS),
-                callback_return=report.get("reference_callback_return", "not_checked"))
+    summary = dict(import_rows=len(matches), driver_exports=len(ROOM_EXPORTS),
+                   callback_return=report.get("reference_callback_return", "not_checked"))
+    if managed_assembly is not None:
+        summary["managed_assembly"] = "matches"
+    return summary
 
 
 def library_difference(expected, actual):
@@ -281,8 +296,9 @@ def run_driver(command, stage, log_path, timeout):
 def run(library, output, driver, save_tool, probe_inputs=None, solid_events=False, allocation=None,
         recorded_index=None, recorded_probe=None, recorded_library_sha256=None, recorded_session=None,
         post_fetch=False, verify_only=False, room=None, require_processed=False, require_interior_change=False,
-        driver_timeout=None, require_load_match=False, preflight=None):
+        driver_timeout=None, require_load_match=False, preflight=None, managed_assembly=None):
     check_driver_timeout(driver_timeout)
+    require(managed_assembly is None or preflight is not None, "--managed-assembly requires --preflight")
     require(not verify_only or driver_timeout is None, "--driver-timeout requires a live replay")
     if room is not None:
         require(not any((allocation, probe_inputs, recorded_index, recorded_probe, recorded_session)),
@@ -339,7 +355,7 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
         recorded_library_sha256 = library_hash
     if preflight is not None:
         require(recorded_session is not None, "--preflight requires --room or --recorded-session")
-        interface_summary = check_preflight(preflight, library_hash)
+        interface_summary = check_preflight(preflight, library_hash, managed_assembly)
     output.mkdir()
     batch = output / "allocation.onimsg"
     shutil.copyfile(source, batch)
@@ -542,6 +558,8 @@ def main():
                         help="compare each replay with the recorded snapshot sequence")
     parser.add_argument("--recorded-probe", type=Path, metavar="DIRECTORY",
                         help="compare each replay with recorded frame counts and selected events")
+    parser.add_argument("--managed-assembly", type=Path, metavar="DLL",
+                        help="check the supplied assembly size and SHA-256 against --preflight")
     parser.add_argument("--preflight", type=Path, metavar="JSON",
                         help="check recorded session library against local preflight --interfaces metadata")
     parser.add_argument("--recorded-library-sha256", metavar="HASH",
@@ -564,7 +582,7 @@ def main():
                  args.recorded_session, args.post_fetch_snapshot, args.verify_only, room=args.room,
                  require_processed=args.require_processed, require_interior_change=args.require_interior_change,
                  driver_timeout=args.driver_timeout, require_load_match=args.require_load_match,
-                 preflight=args.preflight)
+                 preflight=args.preflight, managed_assembly=args.managed_assembly)
     print(dump(report))
     return {"equal": 0, "verified": 0, "different": 1, "inconclusive": 3}[report["status"]]
 
