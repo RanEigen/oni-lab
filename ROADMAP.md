@@ -601,3 +601,25 @@ CAPTURE 和 REPLAY 使用两个独立的新目录。录制成功封存后，从 
 如果实验预期加载不会改变格子，在 reference_smoke.py 的会话回放或 seal_room.py 的 --capture 配合 --replay-output 命令中追加 `--require-load-match`。此项与单快照、双快照均兼容，不能与 --verify-only 合用。默认仍允许后端在加载阶段调整初态。
 
 load_grid_changes 分别比较输入初态与 recorded、first、repeat 的启动前快照，检查尺寸、原点和含边框的格子字段位型，忽略选项字节。即使三方完全一致，加载阶段出现格子差异也返回 1，优先于帧活动不足的判定。合成测试让三方在同一个内部格子上偏离初态一位，验证三组相互比较均一致时仍能检出该差异。
+
+### M2：录制前核对同一候选库的接口
+
+将本机 `python3 preflight.py --interfaces` 的标准输出保存在私有目录。无需存档，缺少存档时预检仍会生成报告。在 `seal_room.py --capture` 命令中追加 `--preflight FILE`，可与独立确认的 --expected-library-sha256 同用。若预检支持 --reference-callback，可在生成报告时一并开启。报告包含 reference_callback_return 时只接受 matches；缺少此字段时没有验证回调类型。
+
+录制前按实际库的 SHA-256 唯一匹配候选 ELF，重新检查全部托管导入以及驱动使用的六个导出。未覆盖、未检查、歧义或报告损坏时返回 2，不启动驱动。不会按报告里的路径加载库，也不把预检内容写入会话。仅使用可信的本机报告和库。名称匹配不能验证 ABI、回调行为或同步安全。
+
+单独重试时可运行 `python3 reference_smoke.py LIB NEW --room CAPTURE 3 2 --preflight FILE --verify-only`。此命令只核对接口元数据和已封存的会话，不加载模拟库。实际回放时去掉 --verify-only，双快照仍需显式开启 --post-fetch-snapshot。分开指定输入时须提供 --recorded-session。录制后直接回放也会在回放前重新核对指定的报告。
+
+预检失败时不会创建回放目录。成功时回放报告的 preflight 仅包含托管导入行数、驱动所需导出数和回调返回类型检查状态。not_checked 表示没有该项证据，matches 仅表示报告记录的返回类型匹配。预检文件中的路径和符号表不会复制进该摘要。
+
+### M2：识别过期的托管接口报告
+
+使用 --preflight 时可追加 `--managed-assembly DLL`，明确指定当前安装的 Assembly-CSharp.dll。录制、单独回放、--verify-only 和录制后的回放会在各阶段创建输出前核对该文件的字节数与 SHA-256。即使模拟库未变，程序集缺失、元数据不完整或内容不符也会返回 2。只读取指定文件，不执行程序集，不使用报告里的路径。
+
+核对通过时，回放摘要的 preflight.managed_assembly 为 matches。未指定时不输出此字段。此项只核对报告与当前文件的一致性，不验证报告来源、录制时的程序集版本或 ABI。
+
+### M2：单独核对录制输入
+
+封存、已校验的会话回放和 --verify-only 报告提供 input_sha256。计算时将 ASCII 串 oni-room-input-v1、一个零字节、分配批次、初态、帧三个完整文件的 SHA-256 原始摘要（各 32 字节）依次拼接，再计算 SHA-256。库、路径、观测和快照数量不参与。v1 和 v2 清单格式不变，自回放仍严格检查原库指纹。
+
+录制或回放可追加 `--expected-input-sha256 HASH`。录制检查源文件，回放先核对清单，再按原流程逐项校验暂存文件。预期指纹与源输入或清单不符时返回 1，不创建本阶段目录。录制后直接回放自动沿用封存时的输入指纹。此标识只覆盖三份文件，不包括材料表、随机状态或实际子步数，不能单独证明跨后端物理条件一致。

@@ -1,5 +1,6 @@
 """Compare independent allocation and frame replays under the Rust reference profile."""
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -15,6 +16,7 @@ import sys
 import zlib
 
 from oni_lab import diff_snapshots, digest, dump, integer, keys, require, snapshot_index, unique
+from preflight import match_imports
 
 
 def probe_counts(directory):
@@ -68,6 +70,21 @@ SESSION_FIELDS = ("library_sha256", "batch_sha256", "initial_sha256", "frame_sha
 
 
 POST_FIELD = "post_fetch_sha256"
+
+
+def room_input_sha256(fields):
+    """Identify the three ordered, pointer-free inputs independently of observations and backend."""
+    keys = ("batch_sha256", "initial_sha256", "frame_sha256")
+    payload = b"".join(bytes.fromhex(fields[key]) for key in keys)
+    return hashlib.sha256(b"oni-room-input-v1\0" + payload).hexdigest()
+
+
+def input_mismatch(expected, fields):
+    require(re.fullmatch(r"[0-9a-fA-F]{64}", expected), "expected a 64-digit hexadecimal input SHA-256")
+    actual = room_input_sha256(fields)
+    if actual != expected.lower():
+        return dict(status="different", check="input_sha256", expected=expected.lower(), actual=actual)
+    return None
 
 
 def session_manifest(library, batch, initial, frame, snapshot, counts, events, *, post_fetch=None):
@@ -127,6 +144,58 @@ def grid_header(path):
 
 
 ROOM_INPUTS = ("allocation.onimsg", "initial.simsave", "frame.onimsg", "frame-probe.json", "solid-events.json")
+
+
+ROOM_EXPORTS = {"SIM_Initialize", "SIM_Shutdown", "SIM_HandleMessages",
+                "SIM_HandleMessage", "SIM_BeginSave", "SIM_EndSave"}
+
+
+def check_preflight(path, fingerprint, managed_assembly=None):
+    """Only use report metadata. Never open a library path supplied by the report."""
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+    except (ValueError, OSError, RecursionError):
+        raise ValueError("cannot read valid preflight JSON") from None
+    require(isinstance(report, dict), "expected preflight object")
+    if managed_assembly is not None:
+        artifact = report.get("managed_assembly")
+        require(isinstance(artifact, dict) and integer(artifact.get("bytes"))
+                and isinstance(artifact.get("sha256"), str),
+                "expected managed assembly size and fingerprint in preflight")
+        try:
+            require(managed_assembly.is_file(), "expected a managed assembly file")
+            require(managed_assembly.stat().st_size == artifact["bytes"]
+                    and digest(managed_assembly) == artifact["sha256"],
+                    "managed assembly differs from preflight")
+        except OSError:
+            raise ValueError("cannot read managed assembly") from None
+    if "reference_callback_return" in report:
+        require(report["reference_callback_return"] == "matches",
+                "preflight callback return type not confirmed")
+    rows = report.get("sim_pinvoke_rows")
+    require(isinstance(rows, list) and rows and all(isinstance(row, str) for row in rows),
+            "expected nonempty preflight --interfaces imports")
+    libraries = report.get("simulation_libraries")
+    require(isinstance(libraries, list), "expected preflight library list")
+    candidates = [lib for lib in libraries if isinstance(lib, dict) and lib.get("sha256") == fingerprint]
+    require(len(candidates) == 1, "expected one preflight candidate with the selected library fingerprint")
+    table = candidates[0].get("dynamic_exports")
+    require(isinstance(table, dict) and table.get("status") == "inspected",
+            "selected library exports not inspected")
+    symbols = table.get("symbols")
+    require(isinstance(symbols, list) and all(isinstance(name, str) for name in symbols),
+            "invalid preflight export list")
+    # Recompute against just this ELF, ignoring cached matches for other candidates.
+    matches = match_imports(rows, [{"relative_path": "selected", "dynamic_exports": table}])
+    require(all(row.get("by_library", {}).get("selected") == "exported" for row in matches),
+            "selected library does not cover all preflight imports")
+    require(ROOM_EXPORTS <= {name.split("@@", 1)[0] for name in symbols},
+            "selected library lacks room driver exports")
+    summary = dict(import_rows=len(matches), driver_exports=len(ROOM_EXPORTS),
+                   callback_return=report.get("reference_callback_return", "not_checked"))
+    if managed_assembly is not None:
+        summary["managed_assembly"] = "matches"
+    return summary
 
 
 def library_difference(expected, actual):
@@ -243,8 +312,10 @@ def run_driver(command, stage, log_path, timeout):
 def run(library, output, driver, save_tool, probe_inputs=None, solid_events=False, allocation=None,
         recorded_index=None, recorded_probe=None, recorded_library_sha256=None, recorded_session=None,
         post_fetch=False, verify_only=False, room=None, require_processed=False, require_interior_change=False,
-        driver_timeout=None, require_load_match=False):
+        driver_timeout=None, require_load_match=False, preflight=None, managed_assembly=None,
+        expected_input_sha256=None):
     check_driver_timeout(driver_timeout)
+    require(managed_assembly is None or preflight is not None, "--managed-assembly requires --preflight")
     require(not verify_only or driver_timeout is None, "--driver-timeout requires a live replay")
     if room is not None:
         require(not any((allocation, probe_inputs, recorded_index, recorded_probe, recorded_session)),
@@ -293,17 +364,26 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
             require(recorded_library_sha256.lower() == manifest["library_sha256"],
                     "conflicting recorded library fingerprints")
         recorded_library_sha256 = manifest["library_sha256"]
+    if expected_input_sha256 is not None:
+        require(recorded_session is not None, "--expected-input-sha256 requires a recorded session")
+        if difference := input_mismatch(expected_input_sha256, manifest):
+            return difference
     library = Path(library).resolve(strict=True)
     library_hash = digest(library)
     if recorded_library_sha256 is not None:
         if difference := library_difference(recorded_library_sha256, library_hash):
             return difference
         recorded_library_sha256 = library_hash
+    if preflight is not None:
+        require(recorded_session is not None, "--preflight requires --room or --recorded-session")
+        interface_summary = check_preflight(preflight, library_hash, managed_assembly)
     output.mkdir()
     batch = output / "allocation.onimsg"
     shutil.copyfile(source, batch)
     report = {"case": case, "input_source": provenance,
               "library_sha256": library_hash, "batch_sha256": digest(batch)}
+    if preflight is not None:
+        report["preflight"] = interface_summary
     if recorded_library_sha256 is not None:
         report["recorded_library_sha256"] = recorded_library_sha256
     # Preserve the original expectations while the two drivers run.
@@ -355,6 +435,7 @@ def run(library, output, driver, save_tool, probe_inputs=None, solid_events=Fals
                 return dict(status="different", check=key, expected=manifest[key], actual=actual[key])
         report["recording"] = check_room(batch, initial, frame, baseline, staged, expected)
         report["verified_session"] = manifest
+        report["input_sha256"] = room_input_sha256(actual)
         if verify_only:
             return dict(report, status="verified", replayed=False)
     # Compare each boundary with the original digests, never with a fresh baseline.
@@ -499,6 +580,12 @@ def main():
                         help="compare each replay with the recorded snapshot sequence")
     parser.add_argument("--recorded-probe", type=Path, metavar="DIRECTORY",
                         help="compare each replay with recorded frame counts and selected events")
+    parser.add_argument("--expected-input-sha256", metavar="HASH",
+                        help="require the combined allocation, initial grid and frame fingerprint")
+    parser.add_argument("--managed-assembly", type=Path, metavar="DLL",
+                        help="check the supplied assembly size and SHA-256 against --preflight")
+    parser.add_argument("--preflight", type=Path, metavar="JSON",
+                        help="check recorded session library against local preflight --interfaces metadata")
     parser.add_argument("--recorded-library-sha256", metavar="HASH",
                         help="require the fingerprint of the simulation library used for recording")
     parser.add_argument("--post-fetch-snapshot", action="store_true",
@@ -518,7 +605,9 @@ def main():
                  args.allocation, args.recorded_index, args.recorded_probe, args.recorded_library_sha256,
                  args.recorded_session, args.post_fetch_snapshot, args.verify_only, room=args.room,
                  require_processed=args.require_processed, require_interior_change=args.require_interior_change,
-                 driver_timeout=args.driver_timeout, require_load_match=args.require_load_match)
+                 driver_timeout=args.driver_timeout, require_load_match=args.require_load_match,
+                 preflight=args.preflight, managed_assembly=args.managed_assembly,
+                 expected_input_sha256=args.expected_input_sha256)
     print(dump(report))
     return {"equal": 0, "verified": 0, "different": 1, "inconclusive": 3}[report["status"]]
 
